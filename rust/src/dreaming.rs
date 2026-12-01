@@ -267,11 +267,20 @@ fn bump_l0_after_reflection(conn: &Connection, record_id: &str, now_ms: i64) -> 
 }
 
 fn audit(conn: &Connection, reason: &str, record_id: &str, now_ms: i64, meta: &str) -> Result<()> {
-    conn.execute(
-        "INSERT INTO audit_log \
-         (ts, trace_id, actor, action, resource_type, resource_id, decision, reason, epoch, meta) \
-         VALUES (?1, NULL, 'dreaming', 'write', 'memory_record', ?2, 'allow', ?3, NULL, ?4)",
-        params![now_ms, record_id, reason, meta],
+    crate::audit::append(
+        conn,
+        &crate::audit::AuditEntry {
+            ts: now_ms,
+            trace_id: None,
+            actor: "dreaming".to_string(),
+            action: "write".to_string(),
+            resource_type: "memory_record".to_string(),
+            resource_id: record_id.to_string(),
+            decision: "allow".to_string(),
+            reason: reason.to_string(),
+            epoch: None,
+            meta: meta.to_string(),
+        },
     )?;
     Ok(())
 }

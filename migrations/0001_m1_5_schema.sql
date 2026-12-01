@@ -216,3 +216,7 @@ CREATE TABLE tenant_member (
   added_at INTEGER NOT NULL,
   PRIMARY KEY (actor, role)
 );
+
+-- 20) Tamper-evident audit chain (P2).
+ALTER TABLE audit_log ADD COLUMN prev_hash TEXT;
+ALTER TABLE audit_log ADD COLUMN hash TEXT;

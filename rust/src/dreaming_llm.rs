@@ -203,13 +203,20 @@ impl<M: ChatModel> LlmDreaming<M> {
                          updated_at=?1 WHERE id=?2",
                         rusqlite::params![now_ms, record_id],
                     )?;
-                    conn.execute(
-                        "INSERT INTO audit_log \
-                         (ts, trace_id, actor, action, resource_type, resource_id, decision, \
-                          reason, epoch, meta) \
-                         VALUES (?1, NULL, 'dreaming', 'write', 'memory_record', ?2, 'allow', \
-                                 'llm_contradicts', NULL, ?3)",
-                        rusqlite::params![now_ms, record_id, notes],
+                    crate::audit::append(
+                        conn,
+                        &crate::audit::AuditEntry {
+                            ts: now_ms,
+                            trace_id: None,
+                            actor: "dreaming".to_string(),
+                            action: "write".to_string(),
+                            resource_type: "memory_record".to_string(),
+                            resource_id: record_id.clone(),
+                            decision: "allow".to_string(),
+                            reason: "llm_contradicts".to_string(),
+                            epoch: None,
+                            meta: notes,
+                        },
                     )?;
                     Ok(())
                 })?;

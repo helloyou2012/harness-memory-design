@@ -20,6 +20,7 @@ pub struct MemoryConfig {
     pub security: SecurityConfig,
     pub providers: ProvidersConfig,
     pub backup: BackupConfig,
+    pub retention: crate::retention::RetentionConfig,
 }
 
 impl Default for MemoryConfig {
@@ -33,6 +34,7 @@ impl Default for MemoryConfig {
             security: SecurityConfig::default(),
             providers: ProvidersConfig::default(),
             backup: BackupConfig::default(),
+            retention: crate::retention::RetentionConfig::default(),
         }
     }
 }
@@ -46,6 +48,7 @@ pub struct SqliteConfig {
     pub mmap_size_mb: u64,
     pub encryption: bool,
     pub encryption_key_env: String,
+    pub encryption_key_file: Option<PathBuf>,
     pub vec_extension: Option<PathBuf>,
 }
 
@@ -58,6 +61,7 @@ impl Default for SqliteConfig {
             mmap_size_mb: 256,
             encryption: false,
             encryption_key_env: "HARNESS_MEMORY_DB_KEY".to_string(),
+            encryption_key_file: None,
             vec_extension: None,
         }
     }
@@ -122,6 +126,8 @@ impl Default for WorkerConfig {
 pub struct SecurityConfig {
     pub audit_read_sample_rate: f64,
     pub encrypt_views: bool,
+    pub rate_limit_per_minute: u32,
+    pub max_records_per_scope: i64,
 }
 
 impl Default for SecurityConfig {
@@ -129,6 +135,8 @@ impl Default for SecurityConfig {
         Self {
             audit_read_sample_rate: 0.05,
             encrypt_views: false,
+            rate_limit_per_minute: 0,
+            max_records_per_scope: 0,
         }
     }
 }
@@ -258,6 +266,17 @@ impl MemoryConfig {
                 "sqlite.encryption=true requires building with --features sqlcipher".to_string(),
             ));
         }
+        if self.sqlite.encryption
+            && crate::keys::resolve_db_key(
+                &self.sqlite.encryption_key_env,
+                self.sqlite.encryption_key_file.as_deref(),
+            )?
+            .is_none()
+        {
+            return Err(MemoryError::Other(
+                "sqlite.encryption=true requires a key via keyfile or env".to_string(),
+            ));
+        }
         if !(0.0..=1.0).contains(&self.security.audit_read_sample_rate) {
             return Err(MemoryError::Other(
                 "security.audit_read_sample_rate must be within 0..=1".to_string(),
@@ -320,7 +339,11 @@ impl MemoryConfig {
 
     pub fn db_config(&self) -> DbConfig {
         let key = if self.sqlite.encryption {
-            env::var(&self.sqlite.encryption_key_env).ok()
+            crate::keys::resolve_db_key(
+                &self.sqlite.encryption_key_env,
+                self.sqlite.encryption_key_file.as_deref(),
+            )
+            .unwrap_or(None)
         } else {
             None
         };

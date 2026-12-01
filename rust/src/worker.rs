@@ -3,7 +3,10 @@
 //! SQLite work stays on the writer thread; the async wrapper uses
 //! `tokio::task::spawn_blocking` so Worker coroutines never hold a connection.
 
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
@@ -366,4 +369,331 @@ pub async fn lease_task_async(
     })
     .await
     .map_err(|err| MemoryError::Other(format!("worker join error: {err}")))?
+}
+
+// ---------------------------------------------------------------------------
+// Unified dispatcher (P0-1). Shared by the standalone `memory_worker` and the
+// in-process worker in `memoryd --with-worker`, so the default deployment is a
+// single process / single writer and the sync>background priority holds.
+//
+// IMPORTANT: the task is leased in one transaction, the work runs OUTSIDE any
+// writer transaction (several kinds open their own), and complete/fail runs in
+// a final transaction. Never call `write_tx` from inside another `write_tx`
+// closure — the single writer thread would deadlock.
+// ---------------------------------------------------------------------------
+
+/// Everything a dispatched task may need besides the DB handle.
+#[derive(Clone)]
+pub struct WorkerCtx {
+    pub views: MarkdownViews,
+    pub retention: crate::retention::RetentionConfig,
+    pub backups_dir: PathBuf,
+    pub backup_keep: usize,
+    pub tombstone_log: PathBuf,
+}
+
+/// Execute one already-leased task, then mark it done/failed. Work errors are
+/// recorded via `fail_task` (with backoff) rather than propagated; only an
+/// infrastructure failure to record the outcome is returned as `Err`.
+pub fn dispatch_task(
+    db: &MemoryDb,
+    task: &Task,
+    ctx: &WorkerCtx,
+    extractor: Option<&(dyn Extractor + Send)>,
+    now_ms: i64,
+) -> Result<()> {
+    let outcome: Result<()> = match task.kind.as_str() {
+        "extract_session" => match extractor {
+            Some(ex) => process_extract_task(db, &task.payload, ex).map(|_| ()),
+            None => Err(MemoryError::Other("llm extractor is disabled".to_string())),
+        },
+        "index_upsert" => {
+            let (record, version) = parse_index_payload(&task.payload)?;
+            db.write_tx(Priority::Background, move |conn| {
+                match index::upsert(conn, &record, version, now_ms) {
+                    Ok(()) | Err(MemoryError::NotFound) => Ok(()),
+                    Err(err) => Err(err),
+                }
+            })
+        }
+        "watermark_repair" => db.write_tx(Priority::Background, move |conn| {
+            repair_watermark(conn, now_ms)
+        }),
+        "markdown_render" => {
+            let id = record_id_from_payload(&task.payload)?;
+            let views = ctx.views.clone();
+            match db.read(|conn| views.render_record(conn, &id, now_ms)) {
+                Ok(_) | Err(MemoryError::NotFound) => Ok(()),
+                Err(err) => Err(err),
+            }
+        }
+        "snapshot_refresh" => {
+            let scope = snapshot_scope(&task.payload)?;
+            let views = ctx.views.clone();
+            db.read(|conn| views.render_scope_snapshot(conn, &scope, 2_000, now_ms))
+                .map(|_| ())
+        }
+        "tombstone_cleanup" => {
+            let tid = tombstone_id_from_payload(&task.payload)?;
+            match crate::cleanup::run(db, ctx.views.clone(), &tid, now_ms) {
+                Ok(_) | Err(MemoryError::NotFound) => Ok(()),
+                Err(err) => Err(err),
+            }
+        }
+        "retention_sweep" => crate::retention::run_sweep(db, &ctx.retention, now_ms).map(|_| ()),
+        "soft_delete_expire" => crate::retention::run_sweep(db, &ctx.retention, now_ms).map(|_| ()),
+        "backup_create" => {
+            let _ = std::fs::create_dir_all(&ctx.backups_dir);
+            let dest = ctx.backups_dir.join(format!("memory-{}.db", now_ms / 1000));
+            match crate::backup::create(db.path(), &dest) {
+                Ok(receipt) if receipt.integrity_ok => {
+                    prune_backups(&ctx.backups_dir, ctx.backup_keep);
+                    Ok(())
+                }
+                Ok(_) => Err(MemoryError::Other(
+                    "backup failed integrity check".to_string(),
+                )),
+                Err(err) => Err(err),
+            }
+        }
+        "tag_normalize" => Ok(()),
+        other => Err(MemoryError::Other(format!(
+            "unsupported task type: {other}"
+        ))),
+    };
+
+    let id = task.id;
+    let token = task.lease_token.clone();
+    match outcome {
+        Ok(()) => {
+            db.write_tx(Priority::Background, move |conn| {
+                complete_task(conn, id, &token, now_ms)?;
+                Ok(())
+            })?;
+        }
+        Err(err) => {
+            let message = err.to_string();
+            db.write_tx(Priority::Background, move |conn| {
+                fail_task(conn, id, &token, &message, now_ms + 60_000, now_ms)?;
+                Ok(())
+            })?;
+        }
+    }
+    Ok(())
+}
+
+/// Lease→dispatch loop. `stop` lets an in-process worker shut down gracefully.
+#[allow(clippy::too_many_arguments)]
+pub fn run_worker_loop(
+    db: &MemoryDb,
+    ctx: &WorkerCtx,
+    extractor: Option<&(dyn Extractor + Send)>,
+    worker_id: &str,
+    interval_ms: u64,
+    lease_ms: i64,
+    once: bool,
+    stop: Option<&AtomicBool>,
+) -> Result<()> {
+    loop {
+        if stop.map(|s| s.load(Ordering::Relaxed)).unwrap_or(false) {
+            return Ok(());
+        }
+        let now = crate::util::now_ms();
+        let token = format!("{worker_id}:{}", Ulid::new());
+        let task = db.write_tx(Priority::Background, move |conn| {
+            lease_task(conn, now, lease_ms, &token)
+        })?;
+        let Some(task) = task else {
+            if once {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(interval_ms));
+            continue;
+        };
+        dispatch_task(db, &task, ctx, extractor, now)?;
+        if once {
+            return Ok(());
+        }
+    }
+}
+
+/// Queue the daily maintenance tasks (idempotent, deduped by UTC day).
+pub fn enqueue_daily_maintenance(db: &MemoryDb, now_ms: i64, backup_enabled: bool) -> Result<()> {
+    let day = crate::metrics::day_of(now_ms);
+    db.write_tx(Priority::Background, move |conn| {
+        conn.execute(
+            "INSERT OR IGNORE INTO task_queue \
+             (type, payload, dedupe_key, priority, state, attempts, max_attempts, run_after, created_at) \
+             VALUES ('retention_sweep','{}',?1,3,'ready',0,8,?2,?2)",
+            params![format!("retention:{day}"), now_ms],
+        )?;
+        if backup_enabled {
+            conn.execute(
+                "INSERT OR IGNORE INTO task_queue \
+                 (type, payload, dedupe_key, priority, state, attempts, max_attempts, run_after, created_at) \
+                 VALUES ('backup_create','{}',?1,3,'ready',0,8,?2,?2)",
+                params![format!("backup:{day}"), now_ms],
+            )?;
+        }
+        Ok(())
+    })
+}
+
+fn prune_backups(dir: &std::path::Path, keep: usize) {
+    if keep == 0 {
+        return;
+    }
+    let mut files: Vec<_> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().and_then(|e| e.to_str()) == Some("db"))
+        .collect();
+    files.sort();
+    let excess = files.len().saturating_sub(keep);
+    for path in files.into_iter().take(excess) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+fn parse_index_payload(payload: &str) -> Result<(String, i64)> {
+    let value: serde_json::Value = serde_json::from_str(payload)?;
+    let record_id = value
+        .get("record_id")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| MemoryError::InvalidIntent("index payload missing record_id".to_string()))?
+        .to_string();
+    let version = value
+        .get("version")
+        .and_then(|v| v.as_i64())
+        .ok_or_else(|| MemoryError::InvalidIntent("index payload missing version".to_string()))?;
+    Ok((record_id, version))
+}
+
+fn record_id_from_payload(payload: &str) -> Result<String> {
+    let value: serde_json::Value = serde_json::from_str(payload)?;
+    Ok(value
+        .get("record_id")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| MemoryError::InvalidIntent("payload missing record_id".to_string()))?
+        .to_string())
+}
+
+fn tombstone_id_from_payload(payload: &str) -> Result<String> {
+    let value: serde_json::Value = serde_json::from_str(payload)?;
+    Ok(value
+        .get("tombstone_id")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| MemoryError::InvalidIntent("payload missing tombstone_id".to_string()))?
+        .to_string())
+}
+
+fn snapshot_scope(payload: &str) -> Result<Scope> {
+    let value: serde_json::Value = serde_json::from_str(payload)?;
+    Ok(Scope {
+        scope_type: value
+            .get("scope_type")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| MemoryError::InvalidIntent("snapshot missing scope_type".to_string()))?
+            .to_string(),
+        scope_id: value
+            .get("scope_id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| MemoryError::InvalidIntent("snapshot missing scope_id".to_string()))?
+            .to_string(),
+    })
+}
+
+/// Build the configured LLM extractor (mock or HTTP). Shared by the standalone
+/// worker and `memoryd --with-worker`.
+pub fn build_extractor(
+    config: &crate::config::MemoryConfig,
+) -> Result<Option<Box<dyn Extractor + Send>>> {
+    let llm = &config.providers.llm;
+    match llm.kind.as_str() {
+        "disabled" => Ok(None),
+        "mock" => {
+            let response = std::env::var("HARNESS_LLM_MOCK_RESPONSE")
+                .unwrap_or_else(|_| "{\"candidates\":[]}".to_string());
+            let model = crate::providers::MockChatModel::new([response]);
+            let extractor = crate::providers::LlmExtractor::new(model, "mock")
+                .with_limits(llm.max_tokens, llm.max_candidates)
+                .with_retry(llm.max_retries, 0)
+                .with_rate_limit(llm.max_requests_per_minute)
+                .with_budget(llm.daily_token_budget);
+            Ok(Some(Box::new(extractor)))
+        }
+        "openai-chat" | "openai-compatible" | "openai-responses" | "anthropic" => {
+            #[cfg(feature = "http-llm")]
+            {
+                let api_key = std::env::var(&llm.api_key_env).unwrap_or_default();
+                let timeout = Duration::from_millis(llm.timeout_ms);
+                let model_box: Box<dyn crate::providers::ChatModel + Send> = match llm.kind.as_str()
+                {
+                    "openai-chat" | "openai-compatible" => {
+                        Box::new(crate::providers::OpenAiCompatibleChatModel::new(
+                            &llm.base_url,
+                            api_key,
+                            timeout,
+                        )?)
+                    }
+                    "openai-responses" => Box::new(crate::providers::OpenAiResponsesModel::new(
+                        &llm.base_url,
+                        api_key,
+                        timeout,
+                    )?),
+                    "anthropic" => Box::new(crate::providers::AnthropicMessagesModel::new(
+                        &llm.base_url,
+                        api_key,
+                        timeout,
+                    )?),
+                    _ => unreachable!(),
+                };
+                let extractor = crate::providers::LlmExtractor::new(model_box, llm.model.clone())
+                    .with_limits(llm.max_tokens, llm.max_candidates)
+                    .with_retry(llm.max_retries, 0)
+                    .with_rate_limit(llm.max_requests_per_minute)
+                    .with_budget(llm.daily_token_budget);
+                Ok(Some(Box::new(extractor)))
+            }
+            #[cfg(not(feature = "http-llm"))]
+            {
+                Err(MemoryError::Other(
+                    "HTTP llm providers require --features http-llm".to_string(),
+                ))
+            }
+        }
+        other => Err(MemoryError::Other(format!(
+            "unsupported providers.llm.kind: {other}"
+        ))),
+    }
+}
+
+/// Cross-process advisory lock so two standalone workers (or a standalone
+/// worker plus `memoryd --with-worker`) cannot both drive the queue. Uses an
+/// OS file lock that is released automatically if the holder exits/crashes.
+pub struct WriterLock {
+    _file: std::fs::File,
+}
+
+impl WriterLock {
+    pub fn acquire(path: &std::path::Path) -> Result<Self> {
+        use fs2::FileExt;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(path)?;
+        file.try_lock_exclusive().map_err(|_| {
+            MemoryError::Other(format!(
+                "another writer holds {}; only one worker may run per database",
+                path.display()
+            ))
+        })?;
+        Ok(Self { _file: file })
+    }
 }

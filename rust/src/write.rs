@@ -627,11 +627,20 @@ fn queue_and_audit(
     }
 
     let meta = json!({"version": version, "status": status}).to_string();
-    conn.execute(
-        "INSERT INTO audit_log \
-         (ts, trace_id, actor, action, resource_type, resource_id, decision, reason, epoch, meta) \
-         VALUES (?1, NULL, ?2, 'write', 'memory_record', ?3, 'allow', ?4, NULL, ?5)",
-        params![now, actor, record_id, reason, meta],
+    crate::audit::append(
+        conn,
+        &crate::audit::AuditEntry {
+            ts: now,
+            trace_id: None,
+            actor: actor.to_string(),
+            action: "write".to_string(),
+            resource_type: "memory_record".to_string(),
+            resource_id: record_id.to_string(),
+            decision: "allow".to_string(),
+            reason: reason.to_string(),
+            epoch: None,
+            meta,
+        },
     )?;
     Ok(())
 }

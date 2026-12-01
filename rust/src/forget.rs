@@ -54,7 +54,7 @@ pub struct ForgetRequest {
 }
 
 pub fn forget(db: &MemoryDb, request: ForgetRequest, now_ms: i64) -> Result<ForgetReceipt> {
-    db.write_tx(Priority::Background, move |conn| {
+    db.write_tx_durable(Priority::Background, move |conn| {
         let (target_type, target_id) = match &request.target {
             ForgetTarget::Record(id) => ("record", id.clone()),
             ForgetTarget::Session(id) => ("session", id.clone()),
@@ -182,24 +182,28 @@ pub fn forget(db: &MemoryDb, request: ForgetRequest, now_ms: i64) -> Result<Forg
             ],
         )?;
 
-        conn.execute(
-            "INSERT INTO audit_log \
-             (ts, trace_id, actor, action, resource_type, resource_id, decision, reason, \
-              epoch, meta) \
-             VALUES (?1, NULL, ?2, 'forget', ?3, ?4, 'allow', ?5, NULL, ?6)",
-            params![
-                now_ms,
-                request.actor,
-                target_type,
-                target_id,
-                request.reason.unwrap_or_else(|| request.mode.as_str().to_string()),
-                json!({
+        crate::audit::append(
+            conn,
+            &crate::audit::AuditEntry {
+                ts: now_ms,
+                trace_id: None,
+                actor: request.actor.clone(),
+                action: "forget".to_string(),
+                resource_type: target_type.to_string(),
+                resource_id: target_id.to_string(),
+                decision: "allow".to_string(),
+                reason: request
+                    .reason
+                    .clone()
+                    .unwrap_or_else(|| request.mode.as_str().to_string()),
+                epoch: None,
+                meta: json!({
                     "records": records.len(),
                     "events": events.len(),
                     "mode": request.mode.as_str()
                 })
-                .to_string()
-            ],
+                .to_string(),
+            },
         )?;
 
         crate::metrics::bump(conn, "forget", 1, now_ms).ok();
@@ -229,7 +233,7 @@ pub fn restore(
 ) -> Result<RestoreReceipt> {
     let tombstone_id = tombstone_id.to_string();
     let actor = actor.to_string();
-    db.write_tx(Priority::Background, move |conn| {
+    db.write_tx_durable(Priority::Background, move |conn| {
         let row: Option<(String, String, String, Option<i64>, String)> = conn
             .query_row(
                 "SELECT target_type, target_id, mode, recover_until, cleanup_state \
@@ -325,17 +329,20 @@ pub fn restore(
             )?;
         }
 
-        conn.execute(
-            "INSERT INTO audit_log \
-             (ts, trace_id, actor, action, resource_type, resource_id, decision, reason, \
-              epoch, meta) \
-             VALUES (?1, NULL, ?2, 'write', 'tombstone', ?3, 'allow', 'restore', NULL, ?4)",
-            params![
-                now_ms,
-                actor,
-                tombstone_id,
-                json!({"restored": restored}).to_string()
-            ],
+        crate::audit::append(
+            conn,
+            &crate::audit::AuditEntry {
+                ts: now_ms,
+                trace_id: None,
+                actor: actor.clone(),
+                action: "write".to_string(),
+                resource_type: "tombstone".to_string(),
+                resource_id: tombstone_id.clone(),
+                decision: "allow".to_string(),
+                reason: "restore".to_string(),
+                epoch: None,
+                meta: json!({"restored": restored}).to_string(),
+            },
         )?;
 
         Ok(RestoreReceipt {

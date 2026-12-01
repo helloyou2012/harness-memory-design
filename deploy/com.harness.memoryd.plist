@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- launchd agent for macOS. Load: launchctl load ~/Library/LaunchAgents/com.harness.memoryd.plist -->
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>com.harness.memoryd</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/bin/memoryd</string>
+        <string>--db</string><string>~/.harness/memory/memory.db</string>
+        <string>--socket</string><string>~/.harness/memory/memoryd.sock</string>
+        <string>--with-worker</string>
+    </array>
+    <key>RunAtLoad</key><true/>
+    <key>KeepAlive</key><true/>
+    <key>StandardErrPath</key><string>~/.harness/memory/memoryd.log</string>
+</dict>
+</plist>

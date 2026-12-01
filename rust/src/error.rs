@@ -28,6 +28,12 @@ pub enum MemoryError {
     #[error("denied by policy")]
     Denied,
 
+    #[error("rate limit exceeded")]
+    RateLimited,
+
+    #[error("scope storage quota exceeded")]
+    QuotaExceeded,
+
     #[error("not found or not visible")]
     NotFound,
 

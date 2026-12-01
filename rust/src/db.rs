@@ -78,7 +78,19 @@ impl MemoryDb {
         T: Send + 'static,
         F: FnOnce(&Connection) -> Result<T> + Send + 'static,
     {
-        self.writer.submit_tx(priority, f)
+        self.writer.submit_tx(priority, false, f)
+    }
+
+    /// Like `write_tx`, but with `synchronous=FULL` around the transaction so a
+    /// power loss cannot lose it (P1 durability). Use for tombstones,
+    /// grant/revocation, and other security-critical commits. The pragma is set
+    /// outside the transaction (SQLite forbids changing it mid-transaction).
+    pub fn write_tx_durable<T, F>(&self, priority: Priority, f: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Connection) -> Result<T> + Send + 'static,
+    {
+        self.writer.submit_tx(priority, true, f)
     }
 
     /// Run `f` on a pooled read-only connection.
@@ -115,11 +127,20 @@ impl MemoryDb {
         let reason = reason.to_string();
         let now = crate::util::now_ms();
         self.write_tx(Priority::Background, move |conn| {
-            conn.execute(
-                "INSERT INTO audit_log \
-                 (ts, trace_id, actor, action, resource_type, resource_id, decision, reason, epoch, meta) \
-                 VALUES (?1, NULL, ?2, ?3, 'memory', ?4, ?5, ?6, NULL, '{}')",
-                rusqlite::params![now, actor, action, resource, decision, reason],
+            crate::audit::append(
+                conn,
+                &crate::audit::AuditEntry {
+                    ts: now,
+                    trace_id: None,
+                    actor,
+                    action,
+                    resource_type: "memory".to_string(),
+                    resource_id: resource,
+                    decision,
+                    reason,
+                    epoch: None,
+                    meta: "{}".to_string(),
+                },
             )?;
             Ok(())
         })
@@ -154,15 +175,25 @@ impl WriterHandle {
         })
     }
 
-    fn submit_tx<T, F>(&self, priority: Priority, f: F) -> Result<T>
+    fn submit_tx<T, F>(&self, priority: Priority, durable: bool, f: F) -> Result<T>
     where
         T: Send + 'static,
         F: FnOnce(&Connection) -> Result<T> + Send + 'static,
     {
         let (done_tx, done_rx) = mpsc::channel::<Result<T>>();
         let job: Job = Box::new(move |conn| {
+            // Durability level must be set outside any transaction.
+            if durable {
+                if let Err(err) = conn.execute_batch("PRAGMA synchronous=FULL;") {
+                    let _ = done_tx.send(Err(err.into()));
+                    return;
+                }
+            }
             if let Err(err) = conn.execute_batch("BEGIN IMMEDIATE;") {
                 let _ = done_tx.send(Err(err.into()));
+                if durable {
+                    let _ = conn.execute_batch("PRAGMA synchronous=NORMAL;");
+                }
                 return;
             }
 
@@ -186,6 +217,9 @@ impl WriterHandle {
                     Err(MemoryError::Other("write closure panicked".to_string()))
                 }
             };
+            if durable {
+                let _ = conn.execute_batch("PRAGMA synchronous=NORMAL;");
+            }
             let _ = done_tx.send(result);
         });
 

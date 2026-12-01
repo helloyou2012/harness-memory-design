@@ -25,25 +25,28 @@
 - `src/skill.rs`：SKILL.md + SQLite 生效状态/digest/usage；`git_skill.rs` 用系统 `git` 做 commit/show/checkout。
 - `src/config.rs`：TOML + env 配置，校验并映射到 `DbConfig`。
 - `src/capability.rs`：SQLite 版本、FTS5、load_extension、SQLCipher、sqlite-vec 探测。
-- `src/bin/memoryd.rs`：Unix socket JSON-lines sidecar（health/search/read/write/l0）。
+- `src/retention.rs`：**P0** 保留期自动过期（raw_event 90d / candidate 30d / TTL / soft→hard / audit 365d），分批删除、sole-evidence 降级。
+- `src/ratelimit.rs`：**P1** 每 actor 令牌桶限流 + 每 Scope 存储配额。
+- `src/audit.rs`：**P2** 防篡改审计哈希链（append + verify_chain）。
+- `src/keys.rs`：**P0** SQLCipher 密钥解析（keyfile 0600 优先于 env）+ 随机密钥生成。
+- `src/bin/memoryd.rs`：Unix socket / TCP JSON-lines sidecar。**P0** token 鉴权并强制覆盖 actor（防伪造）；**P1** 限流/配额、`ready` 就绪探针、schema 版本门禁、优雅停机（SIGTERM→WAL checkpoint）、JSON 日志；`--with-worker` 单进程单写者。
 - `src/bin/memoryd-mcp.rs`：MCP stdio server（initialize/tools/list/tools/call；`memory_context/search/read/write`）。
-- `src/bin/claude_hook.rs`：Claude Code hook adapter（SessionStart/UserPromptSubmit/PostToolUse/Stop；epoch/delta + transcript）。
-- `src/bin/memory_worker.rs`：队列 Worker；消费 index/render/extract_session/tombstone_cleanup。
+- `src/bin/claude_hook.rs`：Claude Code hook adapter（SessionStart/UserPromptSubmit/PreCompact/PostToolUse/Stop；epoch/delta + transcript）。
+- `src/bin/memory_worker.rs`：队列 Worker；消费 index/render/extract_session/tombstone_cleanup/retention_sweep/backup；跨进程 `WriterLock`。
 - `src/bin/memory_adapter.rs`：通用 Adapter CLI（context/start/event/end/search/read），供 Codex/OpenCode/Pi 或 shell wrapper 使用。
 - `src/bin/memory_ops.rs`：运维 CLI（backup / restore / check / pending）。
 - `protocol/memory-protocol-v1.md`：多框架 Memory Protocol v1 + MCP profile。
 - `src/idempotency.rs`：写接口幂等表 helper。
 - `src/redaction.rs`：`session_memory_span` 记录与 transcript redaction（倒序 span 处理）。
-- `src/worker.rs`：任务 lease/complete/fail、`index_upsert`/`watermark_repair`/`markdown_render`/`snapshot_refresh` 处理、tokio `spawn_blocking` 桥。
-- 读写路径带 `tracing` span；sidecar 读取审计写入 `audit_log`。
-- `tests/*`：默认 137 个测试；启用 `http-llm` feature 后 142 个（+5 HTTP provider）。
-  细分：4 单元 · 7 config · 9 core · 13 write path · 5 admission · 3 dreaming · 7 LLM dreaming · 8 LLM extractor · 5 embedding · 12 invariants · 4 L0 render · 1 MCP conformance · 3 migration · 8 policy · 10 retrieval · 2 sidecar · 2 skills · 2 git skill · 1 views worker · 4 worker index · 1 worker extract · 1 Claude hook · 7 forget/cleanup · 7 storage router · 2 generic adapter · 2 metrics · 6 backup/selfcheck · 1 native vec（无扩展时跳过）。
+- `src/worker.rs`：统一任务分发器（lease→work→complete 分离事务，避免嵌套死锁）、`run_worker_loop`、`WriterLock`、tokio `spawn_blocking` 桥。
+- 读写路径带 `tracing` span；审计写入哈希链 `audit_log`。
+- `deploy/`：Dockerfile、systemd unit、launchd plist。
+- `tests/*`：默认 **157** 个测试；`http-llm` **164**；`sqlcipher` **159**。
+  含 retention(5)、ratelimit/ready/quota/schema-gating(4)、audit-chain(2)、keys(3)、SQLCipher 加密(2)、in-process worker(3)、真实 LLM 集成(2，env 门控)。
 
 `cargo clippy --all-targets` 为 0 warning；CI 见 `.github/workflows/ci.yml`。
 
-未完成项见文末“当前边界”。
-
-LLM 抽取已有 `ChatModel`/`LlmExtractor` 与可选 HTTP client；Dreaming 的合并/反思仍是确定性实现，原生 sqlite-vec 查询、完整 RBAC/审计矩阵与 Team 共享库仍待实现。
+**P0/P1/P2 生产化已落地**（详见文末“当前边界”）。真实 LLM 集成已对 Anthropic 协议端点验证通过（env 门控，密钥不入库）。
 
 ## 目录
 
@@ -254,15 +257,15 @@ cargo test --manifest-path rust/Cargo.toml --features http-llm
 - `Cargo.lock` 建议提交，保证迁移工具的依赖可复现。
 - `rusqlite` bundled SQLite 的 FTS5/SQLCipher/sqlite-vec 能力需在启动时做能力探测；`load_extension` feature 已开启，但 sqlite-vec 的实际加载与版本兼容仍需验证。
 
-## 当前边界（v0.5）
+## 当前边界（v0.6 · 生产化）
 
-已实现（参考实现级）：
+已实现并有测试覆盖：
 
 | 领域 | 状态 |
 |---|---|
-| 存储 / 单写者 / 读池 / 审计 | ✅ |
+| 存储 / 单写者 / 读池 / 审计哈希链 | ✅ |
 | 同步写入 / 冲突 / 幂等 / grounding | ✅ |
-| Admission（trait + LLM extractor） | ✅（mock/HTTP） |
+| Admission（trait + LLM extractor） | ✅（mock/HTTP，真实端点已验证） |
 | Dreaming（确定性 + LLM 建议与硬规则） | ✅ |
 | L0 渲染 / delta / 冻结 | ✅ |
 | 检索（结构化/BM25/FTS/LIKE/向量回退/native vec0 接线） | ✅ |
@@ -270,18 +273,21 @@ cargo test --manifest-path rust/Cargo.toml --features http-llm
 | Forget / cleanup / soft restore | ✅ |
 | Markdown 视图 / 快照渲染与删除 | ✅ |
 | Skill registry + Git | ✅ |
-| 多租户 Scope 路由 | ✅ |
+| 多租户 Scope 路由 + 成员管理 + 跨库 fan-out（幂等重试） | ✅ |
 | Sidecar（Unix + TCP）/ MCP / Claude hook / 通用 Adapter | ✅ |
-| 配置 / 能力探测 / tracing | ✅ |
-| SQLCipher | ⚠️ feature + key 接线，未在 CI 构建验证 |
+| 配置 / 能力探测 / tracing / JSON 日志 | ✅ |
+| **P0 单进程单写者**（`--with-worker` + `WriterLock`） | ✅ |
+| **P0 传输鉴权 + actor 强制覆盖**（TCP 必须 token） | ✅ |
+| **P0 SQLCipher 静态加密**（构建 + at-rest 验证 + keyfile/env 密钥） | ✅ |
+| **P0 保留期自动过期**（retention_sweep 调度） | ✅ |
+| **P1 限流 / 每 Scope 配额 / 就绪探针 / schema 门禁 / 优雅停机 / 关键写 FULL 持久化** | ✅ |
+| **P2 审计哈希链 / 真实 LLM 集成 / Dockerfile·systemd·launchd** | ✅ |
 
-仍未完成（需要真实环境或产品决策）：
+仍需真实环境或产品决策（不阻塞单机生产）：
 
-- **SQLCipher 构建与密钥轮换**：代码路径已接，但 CI 未验证 SQLCipher + FTS5 + sqlite-vec 组合。
-- **原生 sqlite-vec 端到端**：`SqliteVecIndex` 已实现并有单元测试，但没有在加载了扩展的环境里跑过真实 KNN。
-- **Team 成员管理**：`storage.rs` 路由已就位，成员/邀请/角色变更流程未实现。
-- **跨 DB 删除 fan-out**：单库清理已实现；跨租户/共享库的级联需要上层编排。
-- **Codex / OpenCode 原生插件**：目前用通用 `memory_adapter` + MCP 覆盖。
-- **CI 矩阵 / 发布流水线**：无 GitHub Actions、无交叉编译产物、无签名。
-- **指标面板 / 成本告警**：只有 tracing + audit_log。
-- **真实模型回归**：所有 provider 测试都用 mock server。
+- **SQLCipher + FTS5 + sqlite-vec 组合 CI**：SQLCipher 已单独构建并通过 at-rest 测试；三者组合的 CI 矩阵需在具备 OpenSSL/扩展产物的 runner 上跑。
+- **原生 sqlite-vec 真实 KNN**：`SqliteVecIndex` 已实现；`sqlite_vec_native` 测试在提供 `HARNESS_SQLITE_VEC_PATH` 时运行。
+- **密钥轮换 / OS keychain 托管**：`keys.rs` 支持 keyfile/env；接 OS keychain/KMS 属部署侧集成。
+- **Codex / OpenCode 原生插件**：目前用通用 `memory_adapter` + MCP 覆盖（见 `adapters/`）。
+- **发布签名 / 交叉编译产物**：CI 已建矩阵；签名/notarization 属发布流水线。
+- **指标面板 / 成本告警**：`metrics_daily` + `stats` 已暴露；Grafana/告警规则属运维侧。

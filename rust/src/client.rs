@@ -100,11 +100,20 @@ impl Write for Connection {
 
 pub struct MemoryClient {
     endpoint: Endpoint,
+    token: Option<String>,
 }
 
 impl MemoryClient {
     pub fn new(endpoint: Endpoint) -> Self {
-        Self { endpoint }
+        Self {
+            endpoint,
+            token: std::env::var("HARNESS_MEMORY_AUTH_TOKEN").ok(),
+        }
+    }
+
+    pub fn with_token(mut self, token: impl Into<String>) -> Self {
+        self.token = Some(token.into());
+        self
     }
 
     pub fn endpoint(&self) -> &Endpoint {
@@ -112,7 +121,12 @@ impl MemoryClient {
     }
 
     /// Send one request and return its `data` payload.
-    pub fn call(&self, request: Value) -> Result<Value> {
+    pub fn call(&self, mut request: Value) -> Result<Value> {
+        if let Some(token) = &self.token {
+            if request.get("token").is_none() {
+                request["token"] = Value::String(token.clone());
+            }
+        }
         let mut connection = Connection::connect(&self.endpoint)?;
         writeln!(connection, "{}", serde_json::to_string(&request)?)?;
         connection.flush()?;

@@ -93,15 +93,23 @@ fn test_provider_protocol_kinds() -> Result<()> {
 }
 
 #[test]
-fn test_sqlcipher_requires_feature() -> Result<()> {
+fn test_sqlcipher_requires_feature_and_key() -> Result<()> {
     let mut config = MemoryConfig::default();
     config.sqlite.encryption = true;
-    let result = config.validate();
+    config.sqlite.encryption_key_env = "HARNESS_CFG_TEST_KEY".to_string();
+    std::env::remove_var("HARNESS_CFG_TEST_KEY");
+
     if cfg!(feature = "sqlcipher") {
-        result?;
-        assert!(config.db_config().key.is_none() || std::env::var("HARNESS_MEMORY_DB_KEY").is_ok());
+        // Encryption on but no key -> rejected.
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("requires a key"), "{err}");
+        // With a key -> valid.
+        std::env::set_var("HARNESS_CFG_TEST_KEY", "a-test-key");
+        config.validate()?;
+        assert_eq!(config.db_config().key.as_deref(), Some("a-test-key"));
+        std::env::remove_var("HARNESS_CFG_TEST_KEY");
     } else {
-        let err = result.unwrap_err().to_string();
+        let err = config.validate().unwrap_err().to_string();
         assert!(err.contains("--features sqlcipher"), "{err}");
     }
     Ok(())

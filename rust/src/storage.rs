@@ -27,9 +27,38 @@ const TARGET_VERSION: i64 = 2;
 
 /// Create a fresh per-scope database: baseline → M1.5 schema → backfill.
 /// Existing databases are left untouched (returns `false`).
+/// Schema version this build expects. Startup refuses a mismatched database
+/// so a newer/older binary never silently misreads the schema (P1 gating).
+pub const CURRENT_SCHEMA_VERSION: i64 = 2;
+
+/// Read the applied schema version (0 if the table is absent).
+pub fn schema_version(conn: &Connection) -> Result<i64> {
+    let present: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='schema_version'",
+        [],
+        |row| row.get(0),
+    )?;
+    if present == 0 {
+        return Ok(0);
+    }
+    Ok(conn.query_row(
+        "SELECT COALESCE(MAX(version),0) FROM schema_version",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
 pub fn bootstrap(path: &Path) -> Result<bool> {
+    bootstrap_with_key(path, None)
+}
+
+/// Bootstrap a fresh database. `key` enables SQLCipher (must be a SQLCipher
+/// build). The schema is created in WAL mode and the M1.5 delta is applied
+/// statement-by-statement, both of which avoid SQLCipher "table is locked"
+/// errors during the tombstone rebuild / journal-mode transition.
+pub fn bootstrap_with_key(path: &Path, key: Option<&str>) -> Result<bool> {
     if path.exists() {
-        let conn = Connection::open(path)?;
+        let conn = open_keyed(path, key)?;
         let version: i64 = conn.query_row(
             "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='schema_version'",
             [],
@@ -40,17 +69,41 @@ pub fn bootstrap(path: &Path) -> Result<bool> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let mut conn = Connection::open(path)?;
-    let tx = conn.transaction()?;
-    tx.execute_batch(BASELINE_SQL)?;
-    tx.execute_batch(M1_5_SCHEMA_SQL)?;
-    tx.execute_batch(M1_5_BACKFILL_SQL)?;
-    tx.execute(
+    let conn = open_keyed(path, key)?;
+    conn.execute_batch("PRAGMA journal_mode=WAL;")?;
+    apply_sql(&conn, BASELINE_SQL)?;
+    apply_sql(&conn, M1_5_SCHEMA_SQL)?;
+    apply_sql(&conn, M1_5_BACKFILL_SQL)?;
+    conn.execute(
         "INSERT INTO schema_version(version, applied_at) VALUES (?1, 0)",
         rusqlite::params![TARGET_VERSION],
     )?;
-    tx.commit()?;
     Ok(true)
+}
+
+fn open_keyed(path: &Path, key: Option<&str>) -> Result<Connection> {
+    let conn = Connection::open(path)?;
+    if let Some(key) = key {
+        conn.pragma_update(None, "key", key)?;
+    }
+    Ok(conn)
+}
+
+/// Strip full-line comments and run each statement separately so cursors are
+/// finalized between statements (SQLCipher-safe for DROP/RENAME migrations).
+fn apply_sql(conn: &Connection, sql: &str) -> Result<()> {
+    let cleaned: String = sql
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("--"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for stmt in cleaned.split(';') {
+        let s = stmt.trim();
+        if !s.is_empty() {
+            conn.execute_batch(s)?;
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone)]

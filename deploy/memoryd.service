@@ -1,0 +1,26 @@
+# systemd unit for the Harness memory sidecar (single-process, in-process worker).
+# Install: copy to /etc/systemd/system/, set HARNESS_MEMORY_AUTH_TOKEN/ACTOR in
+# an EnvironmentFile, then: systemctl daemon-reload && systemctl enable --now memoryd
+[Unit]
+Description=Harness Memory sidecar
+After=network.target
+
+[Service]
+Type=simple
+User=harness
+EnvironmentFile=-/etc/harness/memory.env
+ExecStart=/usr/local/bin/memoryd --db /var/lib/harness/memory/memory.db \
+    --socket /run/harness/memoryd.sock --with-worker
+Restart=on-failure
+RestartSec=2
+# Graceful shutdown: SIGTERM triggers WAL checkpoint + worker stop.
+KillSignal=SIGTERM
+TimeoutStopSec=15
+# Hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/harness /run/harness
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

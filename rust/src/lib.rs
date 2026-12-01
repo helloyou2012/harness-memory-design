@@ -23,6 +23,7 @@
 //! the full RBAC/audit matrix remain design-level.
 
 pub mod admission;
+pub mod audit;
 pub mod backup;
 pub mod capability;
 pub mod cleanup;
@@ -37,12 +38,15 @@ pub mod forget;
 pub mod git_skill;
 pub mod idempotency;
 pub mod index;
+pub mod keys;
 pub mod l0;
 pub mod metrics;
 pub mod model;
 pub mod policy;
 pub mod providers;
+pub mod ratelimit;
 pub mod redaction;
+pub mod retention;
 pub mod retrieval;
 pub mod selfcheck;
 pub mod skill;

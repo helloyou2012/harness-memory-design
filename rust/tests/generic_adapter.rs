@@ -24,10 +24,14 @@ fn start_sidecar(db_path: &std::path::Path) -> Result<(std::process::Child, Stri
         .arg(db_path)
         .arg("--listen")
         .arg(&addr)
+        .arg("--auth-token")
+        .arg(TEST_TOKEN)
+        .arg("--auth-actor")
+        .arg("u1")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()?;
-    let client = MemoryClient::new(Endpoint::tcp(addr.clone()));
+    let client = MemoryClient::new(Endpoint::tcp(addr.clone())).with_token(TEST_TOKEN);
     for _ in 0..150 {
         if client.health().is_ok() {
             return Ok((child, addr));
@@ -37,10 +41,13 @@ fn start_sidecar(db_path: &std::path::Path) -> Result<(std::process::Child, Stri
     anyhow::bail!("memoryd did not become healthy on {addr}");
 }
 
+const TEST_TOKEN: &str = "test-auth-token";
+
 fn run_adapter(args: &[&str], stdin: Option<&str>) -> Result<Value> {
     let mut command = Command::new(env!("CARGO_BIN_EXE_memory_adapter"));
     command
         .args(args)
+        .env("HARNESS_MEMORY_AUTH_TOKEN", TEST_TOKEN)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     if stdin.is_some() {

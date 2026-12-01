@@ -65,7 +65,7 @@
 | 迁移 | 自研 `m1_5_migrate`（`rusqlite`） | 预检/备份/DDL/校验；不依赖外部迁移框架 |
 | 测试 | `cargo test` / `proptest` / `criterion` | 不变式属性测试与性能基准 |
 
-> 当前 `rust/` 已实现 writer/read pool、同步写入、Admission（Extractor trait）、Dreaming（确定性 + LLM 建议与硬规则）、L0 渲染、FTS/LIKE/向量检索（native vec0 接线 + cosine 回退）、`GrantPolicy`（含 admin/auditor/break-glass）、`as_of_tx`、索引/Markdown/快照/清理 Worker、Git-backed Skill registry、forget/restore、多租户 Scope 路由、redaction、TOML/env 配置、能力探测、Unix/TCP sidecar、MCP stdio server、Claude Code hook adapter、通用 Adapter CLI、读取审计与 tracing；LLM 抽取/Embedding 支持 OpenAI Chat Completions、OpenAI Responses、Anthropic Messages 与 OpenAI Embeddings。SQLCipher 有 feature 接线但未在 CI 验证；Team 成员管理与跨库 fan-out、CI/发布流水线、指标面板仍待实现。
+> 当前 `rust/` 已实现 writer/read pool、同步写入、Admission（Extractor trait）、Dreaming（确定性 + LLM 建议与硬规则）、L0 渲染、FTS/LIKE/向量检索（native vec0 接线 + cosine 回退）、`GrantPolicy`（含 admin/auditor/break-glass）、`as_of_tx`、索引/Markdown/快照/清理 Worker、Git-backed Skill registry、forget/restore、多租户 Scope 路由、redaction、TOML/env 配置、能力探测、Unix/TCP sidecar、MCP stdio server、Claude Code hook adapter、通用 Adapter CLI、读取审计与 tracing；LLM 抽取/Embedding 支持 OpenAI Chat Completions、OpenAI Responses、Anthropic Messages 与 OpenAI Embeddings（真实 Anthropic 协议端点已验证）。**生产化 P0/P1/P2 已落地**：单进程单写者（`--with-worker` + 跨进程 `WriterLock`）、TCP token 鉴权并强制覆盖 actor、SQLCipher 静态加密（at-rest 已验证）+ keyfile/env 密钥、保留期自动过期调度、每 actor 限流 + 每 Scope 配额、关键写 `synchronous=FULL`、schema 版本门禁、就绪探针、优雅停机、JSON 日志、防篡改审计哈希链、Dockerfile/systemd/launchd。剩余为部署侧集成（OS keychain/密钥轮换、sqlite-vec 扩展产物 CI、发布签名、指标面板），见 `rust/README.md` 当前边界。
 
 ### 13.3.1 版本要求
 
