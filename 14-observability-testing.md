@@ -19,6 +19,7 @@
 
 ## 14.3 日志、追踪与审计
 
+* **计数指标**：`metrics_daily(day, metric, value)` 记录 write_ok / write_candidate / search / read / forget / cleanup；sidecar `stats` 返回最近 N 天。
 * **结构化日志**：`ts, trace_id, session_id, actor, action, record_id, decision, reason, latency_ms`；**严禁**记录记忆正文与敏感原文。
 * **追踪**：一次 Agent 回合内的 `search → read → write` 串联同一 `trace_id`；Worker 任务带 `task_id`。
 * **检索可解释**：保存每次检索的路由分数、过滤原因计数（用于调试，不含正文）。
@@ -32,6 +33,7 @@
 | tombstoned 出现在索引中 | 每小时 | 立即入队 `index_delete`（P0） |
 | 队列堆积/租约卡死 | 每分钟 | 回收租约、告警 |
 | 唯一当前版本断言 | 每日 | 违反 → 告警并冻结相关记录 |
+| 启动自检（INV-1/2/10/11） | 每次启动 | `selfcheck::run`；水位缺口自动入队 `watermark_repair` |
 | 备份可恢复性演练 | 每周 | 恢复到临时目录并校验 |
 
 ## 14.5 离线评估
@@ -90,12 +92,19 @@
 |---|---|
 | INV-1 | 任意时刻每个 record 至多一个 `tx_to IS NULL` 版本 |
 | INV-2 | `tombstoned` 记录不出现在任何读取、检索、L0、导出结果中 |
-| INV-3 | 撤权提交后，**下一次**模型调用的 Prompt 不含受限内容 |
+| INV-3 | 撤权/删除/隔离后，**下一次**模型调用的 Prompt 不含已登记的记忆注入/工具返回 span；改写残余风险按附录 D.3.5 披露 |
 | INV-4 | 检索结果集 ⊆ 当前读取时刻授权范围 |
 | INV-5 | 派生记忆的权限 ⊆ 来源权限交集 |
 | INV-6 | 旧任务不会在删除后以新 ID 写回 |
 | INV-7 | `user_stated` 的证据全部来自 `role=user` 事件 |
 | INV-8 | 同一 `independence_group` 不重复累计置信度 |
+| INV-9 | soft 删除在恢复窗口内可恢复到 prior status，且对应 suppression 被移除 |
+| INV-10 | 每个可见 record 恰有一个 current version；current version 至少有 1 条 evidence，或 `change_reason=user_confirm` 且有确认事件 |
+| INV-11 | `index_watermark` 连续；水位以下不存在未索引的 current version |
+| INV-12 | `policy_epoch` / `l0_version` 任一变化使对应快照/缓存失效 |
+| INV-13 | 模型发起的 `user_stated` 内容可在触发用户消息中定位 |
+| INV-14 | 仅 Reflection 不能把 `user_stated` 降级或标 invalidated |
+| INV-15 | pinned 条目不得因普通预算装填被静默丢弃 |
 
 ### 14.6.3 崩溃注入
 
@@ -110,6 +119,9 @@
 | 侧信道 | 越权与不存在返回形态一致；延迟无显著差异 |
 | 撤权 | 撤权后快照重建验证；并发检索验证 |
 | 导出 | 不含已删/隔离/越权内容 |
+| 上下文清除 | 先 `memory_read` 再 delete/撤权/隔离，下一次模型调用 Prompt 不含已登记 span |
+| 软删除恢复 | soft delete → restore → suppression 移除 → 可重新写入；无重复记录 |
+| 幂等重试 | 写成功后丢响应，重试返回同一结果；payload 不同 → `IDEMPOTENCY_MISMATCH` |
 | Fail-closed | 策略引擎故障注入 → 一律拒绝 |
 
 ### 14.6.5 性能测试
@@ -119,6 +131,8 @@
 ### 14.6.6 回归与发布门禁
 
 CI：单元 + 属性（固定种子 + 随机种子各一轮）+ 安全语料 + 检索基线；Nightly：崩溃注入 + 长时间浸泡 + 性能基线对比。
+
+> Rust 参考实现：`cargo test` + `proptest` + `criterion`；CI 固定 `rustc` 版本、`Cargo.lock` 与 bundled SQLite 编译选项，避免“本机能跑、发布二进制能力不同”。
 
 ## 14.7 运维手册要点
 

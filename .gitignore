@@ -28,6 +28,7 @@
 # Build output
 dist/
 build/
+target/
 
 # Node.js
 node_modules/

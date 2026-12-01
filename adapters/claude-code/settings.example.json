@@ -1,0 +1,45 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/absolute/path/to/claude_hook --socket /Users/you/.harness/memory/memoryd.sock --actor u1 --scope user:u1 --policy local"
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/absolute/path/to/claude_hook --socket /Users/you/.harness/memory/memoryd.sock --actor u1 --scope user:u1 --policy local"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/absolute/path/to/claude_hook --socket /Users/you/.harness/memory/memoryd.sock --actor u1 --scope user:u1 --policy local"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/absolute/path/to/claude_hook --socket /Users/you/.harness/memory/memoryd.sock --actor u1 --scope user:u1 --policy local --ingest-transcript"
+          }
+        ]
+      }
+    ]
+  }
+}

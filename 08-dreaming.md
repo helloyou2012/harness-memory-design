@@ -1,5 +1,7 @@
 # 08 后台记忆整合（Dreaming）
 
+> 状态迁移、有效使用埋点与批次回滚的权威语义见[附录 D](appendix-d-state-lifecycle.md)；本章与附录 D 冲突时，以附录 D 为准。
+
 ## 8.1 目标
 
 借鉴 Sleep-time Compute，在空闲时异步整理、校正、进化记忆，保持记忆**精炼、准确、可用**，同时避免自我强化与成本失控。
@@ -52,6 +54,7 @@ UPDATE task_queue SET state='ready' WHERE state='leased' AND lease_until<:now;
 ```
 
 * 重试退避：`run_after = now + base·2^attempts + jitter`，`attempts ≥ max_attempts` → `dead`，告警并保留现场。
+* `complete/fail` 必须携带 `lease_token`；租约回收后旧 token 的提交应拒绝，防止僵尸 Worker 双写。
 * 处理函数**必须幂等**（由 `idem_key`、`content_hash`、版本号保障）。
 
 ### 8.4.3 去重与合并
@@ -67,6 +70,7 @@ worker_cursor(name='consolidate:<scope>', cursor='<tx_from|rowid>')
 * 只处理 cursor 之后的变更；**游标推进与处理结果在同一事务**。
 * 崩溃后从上一次游标继续，天然幂等。
 * 全量扫描仅用于：索引重建、Embedding 升级、策略大改、迁移。
+* 游标推进必须单调：`cursor = MAX(cursor, new_cursor)`；旧 Worker 不得回退游标。
 
 ## 8.6 Consolidation（合并）
 
@@ -90,6 +94,8 @@ worker_cursor(name='consolidate:<scope>', cursor='<tx_from|rowid>')
 | 权限取交集 | 合并结果权限 = 各来源权限交集（最严格） |
 | 内容不得新增事实 | 合并文本中的断言必须能在来源文本中找到支撑（可用 LLM 校验 + 字面覆盖率） |
 | 冲突不吞并 | 簇内存在互斥取值 → 保持 `disputed`，不强行合并 |
+
+> 合并时优先保留 `user_stated` 记录作为 canonical record，其他来源作为证据/别名并入。若只能新建合并记录，其 provenance 取最低，但必须保留 `user_stated` 原文与证据，且不能因合并丢失“是否可进 L0”所需的来源信息。
 
 ### 8.6.3 合并建议 Schema
 
@@ -118,6 +124,7 @@ worker_cursor(name='consolidate:<scope>', cursor='<tx_from|rowid>')
    contradicts   → 生成修正版本（或标 invalidated），关联证据
    insufficient  → 降级为 candidate 或标 stale，并建议向用户确认
 4. 若证据已被 Tombstone：记忆失去支撑 → 降级/标待删，按策略处理
+5. **user_stated 护栏**：`contradicts` 不得仅凭模型判断把 `user_stated` 降级或标 invalidated；必须由用户确认，或有权威外部证据并标记 disputed。模型只能提出“待用户确认”的建议。
 ```
 
 ### 8.7.3 反思防幻觉
@@ -160,6 +167,8 @@ promote(r) ⇔
 
 **单纯被注入 L0 或被检索返回不计入使用**，避免"越被展示越重要"的自强化。
 
+> 上述信号需要 `memory_usage` 埋点与 Agent 输出中的 ID 引用解析（附录 C.7 第 8 条 / D.6）；没有埋点时 `cross_session_reuse` 恒为 0，晋升条件无法满足。
+
 ## 8.11 防召回反馈环
 
 ### 8.11.1 问题
@@ -179,8 +188,14 @@ promote(r) ⇔
 ### 8.11.3 independence_group 生成
 
 ```
-group = hash( session_origin | source_url_or_tool | derived_from_group_if_any )
-同一网页/同一文档/同一用户陈述的多次复述 → 同一 group
+group = hash( source_identity | derived_from_group_if_any )
+# source_identity:
+#   user_stated        → user:<uid>（可选再拼 subject|attribute）
+#   external_observed  → normalized_url | document_id | tool:<tool>+resource_id
+#   model_inferred     → 继承其证据来源的 group（无来源则 parent_group）
+# 禁止把 session_id / session_origin 放入 group
+
+同一网页/同一文档/同一用户在不同会话的复述 → 同一 group，不得计为独立证据
 ```
 
 ## 8.12 事务与容错
@@ -190,7 +205,7 @@ group = hash( session_origin | source_url_or_tool | derived_from_group_if_any )
 * 提交前复核（事务内）：源事件/记忆未 tombstoned；Scope 授权仍有效（`policy_epoch` 未变或仍满足）；目标记录 `row_version` 未变。任一不满足 → 放弃本次提交，任务标 `skipped`。
 * Worker 异常退出 → 租约过期 → 重领 → 从游标恢复。
 
-```python
+```text
 def commit_dreaming(plan):
     with write_tx() as tx:                                    # BEGIN IMMEDIATE
         if tx.any_tombstoned(plan.source_ids): return Skip('tombstoned')
@@ -225,3 +240,5 @@ def commit_dreaming(plan):
 * 每次 Dreaming 变更生成 `change_batch_id`，记录前后版本；
 * 支持按批次**回滚**（以新版本恢复旧内容，保持 append-only）；
 * 指标：合并/晋升/降级数量、被用户更正比例（衡量整合质量）、成本、失败率。
+
+> 批次计划、前后版本与回滚状态存 `change_batch` 表（附录 D.6/B.3）；`memory_version.change_batch_id` 只是关联键。

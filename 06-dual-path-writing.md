@@ -1,5 +1,7 @@
 # 06 双路径写入（Dual-path Writing）
 
+> 状态迁移、删除传播、快照失效与幂等细节以[附录 D](appendix-d-state-lifecycle.md)为准；本章与附录 D 冲突时，以附录 D 为准。
+
 ## 6.1 目标
 
 * **同步路径**：用户明确的保存/更正/删除，立即提交，用户即时可见。
@@ -95,18 +97,22 @@ conflict_key = (scope, subject, attribute)
 
 | 序 | 规则 | 结果 |
 |---|---|---|
-| 1 | 用户显式更正（origin=sync_user，user_stated） | 新版本胜出 |
+| 1 | 用户显式更正（user_stated；同步或异步），且证据时间不早于现有版本 | 新版本胜出 |
 | 2 | 来源等级：user_stated > external(high) > external(low) > model_inferred | 高者胜出 |
 | 3 | 证据质量：独立证据组数、证据新鲜度 | 强者胜出 |
 | 4 | 时间：更晚的 valid_from（不得覆盖更高来源等级） | 新者胜出 |
 | 5 | 仍无法裁决 | 保留双方，状态 `disputed`，建立 `conflicts_with` |
 
+> 同级 `user_stated` 时，**用户最新明确陈述优先于“证据组数”**；证据组数只用于推断/外部来源的裁决。迟到抽取的旧用户陈述（`evidence_time` 早于现有版本）不得覆盖新陈述。新事实替代旧事实（非更正）时，自动闭合旧版本的 `valid_to = 新版本 valid_from`。
+
 ### 6.5.3 伪代码
 
-```python
+```text
 def resolve(existing, incoming):
-    if incoming.origin == 'sync_user' and incoming.prov == 'user_stated':
-        return Supersede(existing, incoming)
+    if incoming.prov == 'user_stated':
+        if incoming.evidence_time >= existing.evidence_time:   # 迟到抽取的旧陈述不得覆盖新陈述
+            return Supersede(existing, incoming)
+        return Reject(incoming, 'stale_user_statement')
     if rank(incoming.prov, incoming.trust) != rank(existing.prov, existing.trust):
         return Supersede(existing, incoming) if rank(incoming) > rank(existing) else Reject(incoming, 'lower_rank')
     ev_in, ev_ex = independent_groups(incoming), independent_groups(existing)
@@ -114,17 +120,21 @@ def resolve(existing, incoming):
         return Supersede(existing, incoming) if ev_in > ev_ex else Reject(incoming, 'weaker_evidence')
     if incoming.valid_from and existing.valid_from and incoming.valid_from > existing.valid_from:
         return Supersede(existing, incoming)
-    return Dispute(existing, incoming)           # 两版本并存
+    return Dispute(existing, incoming)           # 两个 record 并存，各自一个 current version
 ```
+
+> `Dispute(existing, incoming)` 的语义是“existing record 与 incoming **新建 record** 就同一 `(scope, subject, attribute)` 存在未裁决冲突”，不是在同一 record 内保留两个 current version。每条争议 record 各自只有一个 `tx_to IS NULL` 版本；两 record 通过 `conflicts_with` 或 `dispute_group` 关联。`memory_confirm(record_id, version)` 用于选定胜者。
 
 ### 6.5.4 Supersede 的数据变化
 
 ```
-旧版本：tx_to = now；record.status 保持/转 superseded（若整体被替代）
+旧版本：tx_to = now；record.status 保持 active（仅当整条 record 被另一条 record 取代时才置 superseded）
 新版本：version = old+1；supersedes = 'rid:old'；tx_from = now；tx_to = NULL
 record：current_version = new；row_version += 1；updated_at = now
-edge：新版本 derived_from 旧证据（保留）
+evidence：新版本默认复制旧版本的 evidence_link（保留）
 ```
+
+> 若 incoming 是同一 record 的新内容，Supersede 产生新版本（record 仍 active）；若 incoming 是新建 record，则旧 record 置 superseded 并写 `merged_into`。
 
 ### 6.5.5 Dispute 的后续
 
@@ -149,6 +159,8 @@ WHERE id=:id AND row_version=:expected;      -- changes()==0 → 重读后重试
 
 幂等键构成：`sha256(scope | subject | attribute | normalize(content) | sorted(evidence_event_ids) | op)`。
 
+> `memory_record.idem_key UNIQUE` 只承担 create 的幂等；update/confirm/forget/restore 的幂等由 `idempotency(key, request_hash, result_json, expires_at)` 表承担（附录 D.5/D.6）。同一 key 携带不同 payload 返回 `IDEMPOTENCY_MISMATCH`，不得静默复用旧结果。
+
 ## 6.7 Frozen Snapshot 机制
 
 ### 6.7.1 目的
@@ -163,9 +175,11 @@ WHERE id=:id AND row_version=:expected;      -- changes()==0 → 重读后重试
   · 记忆写入：仅持久化，不改前缀
   · 需让模型感知的变化：追加 <memory_delta>（尾部增量，不破坏前缀缓存）
 强制重建条件（下一次模型调用前）：
-  ① 删除/撤权（policy_epoch 变化）           ← 必须重建，不能只靠 delta 声明作废
+  ① 删除/撤权/隔离（policy_epoch 变化，或 status=quarantined）  ← 必须重建，不能只靠 delta 声明作废
   ② 受影响条目位于冻结前缀且为更正/争议（累计 delta 超阈值）
   ③ 上下文压缩/摘要时机（顺带重建）
+  ④ sensitivity 升级为 high / 项目或 Scope 切换 / Skill active 版本变化
+  ⑤ 任何①类变化还必须对历史工具结果做 span redaction（见附录 D.4）
 ```
 
 ### 6.7.3 为什么撤权不能用 delta
@@ -177,11 +191,13 @@ WHERE id=:id AND row_version=:expected;      -- changes()==0 → 重读后重试
 ```
 <memory_delta since_epoch="42" seq="3">
 - [P-017] 已更正：回复语言偏好由「中文」改为「中英双语」。
-- [N-031] 新增：评审时优先检查事务边界。
+- [X-031] 新增：评审时优先检查事务边界。
 </memory_delta>
 ```
 
 删除类变化**不进入 delta**，而触发重建（见 6.7.2 ①）。
+
+delta 条目与 `<memory_core>` 同 ID 时，delta 优先；模板必须显式声明这一点，避免模型继续采用冻结前缀中的旧值。
 
 ### 6.7.5 重建成本控制
 
@@ -214,6 +230,8 @@ memory_confirm(record_id)         -- 用户确认，candidate→active
 | 紧随用户明确保存指令 | user_stated, active |
 | 用户未明确要求 | model_inferred, candidate |
 | 触发于外部/工具内容之后 | external_observed, candidate；且开启注入检测 |
+
+> **内容 grounding 硬规则**：模型调用 `memory_write` 时，若写入内容无法在“触发本轮保存意图的用户消息”中定位到逐字/高相似证据 span，则不得标为 `user_stated`/`active`，只能 `candidate`（或按来源标 `external_observed`）。仅“上一轮包含保存意图”不足以授权写入任意内容。
 
 ## 6.10 错误与重试
 

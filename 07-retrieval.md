@@ -1,5 +1,7 @@
 # 07 主动记忆检索（Active Memory Retrieval）
 
+> 索引水位、缓存失效与权限前置的权威语义见[附录 D](appendix-d-state-lifecycle.md)；本章与附录 D 冲突时，以附录 D 为准。
+
 ## 7.1 目标
 
 让 Agent **自主、精准、安全**地获取记忆：权限前置、混合召回、可信度与相关性分离、预算可控。
@@ -30,12 +32,12 @@ memory_search(query, filters, mode, budget)
 
 ### 7.3.2 访问范围计算
 
-```python
+```text
 def access_scope(actor, purpose):
     roles   = db.role_bindings(actor)                              # (role, scope)
     scopes  = [s for (r, s) in roles if rbac_allows(r, 'read')]
     scopes  = [s for s in scopes if grants.purpose_ok(actor, s, purpose)]
-    epoch   = policy_epoch.current(scopes)
+    epoch   = epoch_token(scopes)                                   # 各 scope 的 policy_epoch 组成的确定性 token
     return ScopeSet(scopes, epoch)                                  # 缓存键含 epoch
 ```
 
@@ -48,6 +50,7 @@ def access_scope(actor, purpose):
 | C. 范围内精确扫描 | 候选 ≤ 5 万时对受限集合做暴力 KNN | 小规模 | 无需依赖扩展过滤能力 |
 
 > `index_meta` 的 scope 字段可能滞后，**最终权限一律以回表复核为准**。
+> 索引默认**全量写入**（含当前无权的 Scope），权限只在查询条件与回表复核；若选择“过滤索引”，授权开通必须触发回填，否则 2.4.1 的“授权开通立即可检索”不成立。
 
 ### 7.3.4 FTS 路 SQL 示例
 
@@ -98,17 +101,19 @@ rrf(d) = Σ_r  w_r / (k + rank_r(d))      k=60
 
 | 方案 | 做法 | 取舍 |
 |---|---|---|
-| trigram | FTS5 `tokenize='trigram'` | 对 ≥3 字短语召回好；2 字词需 LIKE 兜底；索引较大 |
+| trigram | FTS5 `tokenize='trigram'` | 对 ≥3 字短语召回好；2 字词需回 `memory_version.content` 做 LIKE 兜底（contentless FTS 表列值为 NULL，不能直接 LIKE）；索引较大 |
 | 预分词 | 写入与查询均用同一分词器分词后空格连接，`unicode61` 索引 | 召回精度高；需维护分词词典 |
 | 向量互补 | 语义路承担同义/改写召回 | 需多语言 Embedding |
 
 Embedding 版本管理：`embed_model`、`embed_version` 记录在 `index_meta`；模型升级走**影子索引**（新旧并存，查询仅用一个版本，回填完成后原子切换）。
 
+> contentless FTS 不存原文，不能直接对 `memory_fts` 做 LIKE、snippet 或 highlight；2 字词兜底应查 `memory_version.content`，需要高亮时改用 external-content FTS5 或从原文表生成片段。
+
 ## 7.6 回表复核与时态过滤
 
 对 RRF 的 Top-N（默认 20）逐条：
 
-```python
+```text
 for h in top_n:
     r = db.current(h.record_id)                       # 新读事务
     if r.status in ('tombstoned',):          drop + enqueue index_delete
@@ -156,7 +161,7 @@ final      = relevance × applicable × (α + β·trust) × recency        # α=
 索引最终一致，写后立即检索可能漏掉。做法：
 
 ```sql
--- last_indexed_watermark 由 Worker 维护（已完成索引的最大 tx_from）
+-- last_indexed_watermark = 连续已索引的低水位（不是“最大已完成”）；乱序/失败任务不得推进水位
 SELECT r.id, v.version FROM memory_record r JOIN memory_version v
   ON v.record_id=r.id AND v.version=r.current_version
 WHERE v.tx_from > :watermark
@@ -167,6 +172,8 @@ WHERE v.tx_from > :watermark
 
 结果以较低权重（约 0.8）并入 RRF；数量上限（默认 20）。
 
+> 水位必须连续：若任务乱序完成，水位只能推进到最长的连续前缀；否则 `tx_from > watermark` 会漏掉空洞中的记录。生产查询还应加时间窗下限（如 `now - 24h`），避免索引长时间停摆后无界扫描；积压过大时降级并告警。
+
 ## 7.9 检索预算与自主多轮检索
 
 | 预算项 | 默认 | 说明 |
@@ -176,7 +183,9 @@ WHERE v.tx_from > :watermark
 | max_returned_tokens / 次 | 2000 | 超出按 final 分数裁剪 |
 | session_search 次数 | 2 | L2 较贵，限制更严 |
 
-Harness 对 `(normalized_query, scope_set, epoch)` 做回合内去重缓存，缓存键含 `policy_epoch`；重复相同检索直接返回缓存并提示"已检索过"。
+Harness 对 `(normalized_query, scope_set, epoch_token, mode, as_of, filters, top_k, embed_model, index_watermark)` 做回合内去重缓存；history/current 分池；重复相同检索直接返回缓存并提示"已检索过"。
+
+> `memory_read` 同样受 `max_returned_tokens` 约束；超限时返回 `summary` + `content_truncated=true`，提示用 `version`/`session_search` 深入，不得一次性把长正文塞满上下文。
 
 ### 7.9.1 Agent 检索策略（系统指令片段）
 

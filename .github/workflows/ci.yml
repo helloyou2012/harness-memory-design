@@ -1,0 +1,95 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+      - name: rustfmt
+        working-directory: rust
+        run: cargo fmt --all -- --check
+      - name: clippy (default)
+        working-directory: rust
+        run: cargo clippy --all-targets -- -D warnings
+      - name: clippy (http-llm)
+        working-directory: rust
+        run: cargo clippy --all-targets --features http-llm -- -D warnings
+
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        features: ["", "--features http-llm"]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+      - name: cargo test
+        working-directory: rust
+        run: cargo test ${{ matrix.features }} --all-targets
+      - name: cargo build bins
+        working-directory: rust
+        run: cargo build --bins ${{ matrix.features }}
+
+  sqlcipher:
+    # SQLCipher is opt-in and replaces the bundled SQLite build, so it runs in a
+    # separate job to keep the matrix cache warm for the default build.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: install build deps
+        run: sudo apt-get update && sudo apt-get install -y libssl-dev pkg-config
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+          key: sqlcipher
+      - name: build with sqlcipher
+        working-directory: rust
+        run: cargo build --features sqlcipher --lib
+      - name: config rejects encryption without feature
+        working-directory: rust
+        run: cargo test --lib
+
+  docs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: check markdown links
+        run: |
+          python3 - <<'PY'
+          import glob, os, re, sys
+          bad = []
+          for path in glob.glob('**/*.md', recursive=True):
+              if 'rust/target' in path:
+                  continue
+              text = open(path, encoding='utf-8').read()
+              for match in re.finditer(r'\]\(([^)#]+\.md)(?:#[^)]*)?\)', text):
+                  target = os.path.normpath(
+                      os.path.join(os.path.dirname(path), match.group(1))
+                  )
+                  if not os.path.exists(target):
+                      bad.append((path, match.group(1)))
+          for path, target in bad:
+              print(f'{path}: missing {target}')
+          sys.exit(1 if bad else 0)
+          PY

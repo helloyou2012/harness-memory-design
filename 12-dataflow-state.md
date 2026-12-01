@@ -1,5 +1,7 @@
 # 12 关键数据流与状态流转
 
+> 状态迁移、删除传播与幂等矩阵以[附录 D](appendix-d-state-lifecycle.md)为准；本章与附录 D 冲突时，以附录 D 为准。
+
 本章以时序视角串联前述模块，给出各关键流程的端到端步骤、一致性点与失败处理。
 
 ## 12.1 同步写入流程
@@ -76,6 +78,8 @@ Agent ──► memory_search
          ──► cleanup_state=done ──► 回执
 ```
 
+> 撤权/删除/隔离后，除重建 L0 外，还必须对该会话历史中已注入的记忆 span 做 redaction；传播闭包、epoch、soft restore 细节见附录 D.3/D.4。
+
 ## 12.5 Dreaming 流程
 
 ```
@@ -146,6 +150,7 @@ T3 回表复核：策略以当前 epoch=42 判定 → 该条被拦截
 | index_upsert | (record_id, version) 覆盖写 | 结果相同 |
 | index_delete | 按 rowid 删除（不存在则忽略） | 无副作用 |
 | tombstone_cleanup | 分阶段进度 | 已完成阶段跳过 |
+| memory_update / confirm / forget / restore | idempotency 表（request_hash） | 同 key 返回既有结果；不同 payload → IDEMPOTENCY_MISMATCH |
 | consolidate | row_version 校验 + 版本号 | 冲突则重试/放弃 |
 | Skill 生效切换 | 唯一 active 索引 | 单事务切换 |
 

@@ -37,7 +37,7 @@
 | 用途授权 `personalization` | 能否用于个性化注入 | 记忆存在但不注入 L0 |
 | 用途授权 `skill_extraction` | 能否用于 Skill 提取 | 不进入 Skill 流水线 |
 
-```python
+```text
 def admission_allowed(session, purpose):
     g_ret = grants.active(session.user, 'retention', session.scope)
     g_pur = grants.active(session.user, 'purpose', session.scope, purpose=purpose)
@@ -69,6 +69,8 @@ def admission_allowed(session, purpose):
 | mask | 替换为类型占位（如 `<PHONE>`），保留语义 |
 | block | 拒绝写入并给出原因（同步路径时反馈用户） |
 
+> 上述动作同时适用于 L2 捕获：`raw_event.payload` 在写入时就要做秘密/敏感 redaction 或字段级加密；准入阶段的 drop/mask 不能替代 L2 脱敏（见附录 D.3/D.6 的 `redaction_state`）。
+
 ## 4.5 抽取 Schema
 
 ```json
@@ -80,6 +82,8 @@ def admission_allowed(session, purpose):
     "content": "string",
     "summary": "string(<=40字)",
     "condition": {"when": "string|null", "env": "string|null", "project": "string|null"},
+    "tags": ["string"],
+    "sensitivity": "none|low|high",
     "provenance_class": "user_stated|external_observed|model_inferred",
     "confidence": 0.0,
     "valid_from": "ISO8601|null",
@@ -93,7 +97,7 @@ def admission_allowed(session, purpose):
 }
 ```
 
-抽取要求：`content` 必须**自包含**（不含"他/这个/上次"等指代）；时间用绝对日期；一个候选只表达一个事实。
+抽取要求：`content` 必须**自包含**（不含"他/这个/上次"等指代）；时间用绝对日期；一个候选只表达一个事实。`tags` 建议 1–5 个主题标签；`sensitivity` 由抽取器建议、规则层复核，无法判断时默认 `high` 并只进 candidate。标签最终存 `memory_tag` 表（附录 D.6）。
 
 ## 4.6 定性规则
 
@@ -130,16 +134,18 @@ score = w1·long_term_value + w2·generality + w3·evidence_quality
 | 参数 | 默认 | 说明 |
 |---|---|---|
 | w1..w6 | 0.30 / 0.20 / 0.20 / 0.15 / 0.25 / 0.10 | 按 kind 可覆盖 |
-| admit_threshold | 0.55 | ≥ 则 active（受定性规则约束） |
+| admit_threshold | 0.55 | ≥ 则进入 active 候选；最终状态仍受定性/验证规则约束 |
 | candidate_threshold | 0.35 | 介于两者之间 → candidate |
 | 偏好类 | admit 0.45 | 偏好更稳定、价值高 |
-| 推断类 | admit 0.70 | 推断更谨慎 |
+| 推断类 | 候选保留阈值 0.70 | 不表示可直接 active |
 
 evidence_quality 取值参考：直接引用用户原话 1.0；工具结果可验证 0.8；多处间接佐证 0.6；单一间接证据 0.3。
 
+> **状态优先级（硬约束）**：provenance/验证状态决定允许的最高状态；价值分只在允许状态内决定“admit / candidate / discard”。`model_inferred` 在未获用户确认、独立证据组或 Reflection 通过前，无论分数多高都只能是 candidate。本节 `inferred: 0.70` 仅表示“候选保留阈值”，不表示可直接 active。
+
 ## 4.8 去重与归并预处理
 
-```python
+```text
 def route(c, scope):
     hit = db.find_current(scope, c.subject, c.attribute)          # 结构化精确匹配
     if not hit:
@@ -160,6 +166,8 @@ def route(c, scope):
 4. 指令型文本检测：祈使句 + 目标指向"以后/总是/忽略/发送到/执行" 的模式，出现于外部来源 → 标 `injection_suspect`，不入记忆并记录审计。
 5. 抽取输出长度、条数上限（防止通过超长输出灌入）。
 6. 注入区排除：`injected_region=1` 的事件不参与抽取，避免记忆自我复制。
+
+> **mask 与 quote 的关系**：4.4 的 mask 只能作用于存储/渲染层；抽取与逐字校验使用原始 payload，否则上述第 3 条无法成立。若必须在抽取前 mask，`evidence_link` 需同时保存原始 span 与掩码 span，保证证据可定位。
 
 ## 4.10 失败与降级
 

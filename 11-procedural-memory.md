@@ -134,7 +134,7 @@ CREATE TABLE skill_usage (
 |---|---|
 | Schema | frontmatter 完整、版本号合法、目录结构合规 |
 | 秘密扫描 | 密钥、Token、内网地址、个人信息 |
-| 危险命令扫描 | `rm -rf`、`curl | sh`、对外发送、权限提升、写系统目录 |
+| 危险命令扫描 | `rm -rf`、`curl \| sh`、对外发送、权限提升、写系统目录 |
 | 依赖声明 | 脚本依赖的工具/权限是否在 `requires` 声明 |
 | 注入扫描 | 文本中是否含针对 Agent 的越权指令 |
 | 可复现性 | 在沙箱按"验证方式"跑一次（可选，risk≥medium 必须） |
@@ -159,6 +159,7 @@ Harness：读 skill_registry(active) → 校验 digest → 读取 SKILL.md 正�
 * 加载受 Scope 与授权约束（同样走 Policy Engine）。
 * 脚本执行权限 = 当前用户/项目权限 ∩ Skill 声明权限；**不因 Skill 提升权限**。
 * 一个任务同时加载的 Skill 数量设上限（默认 3），防止上下文膨胀与指令冲突。
+* `skill_read` 必须对 `path` 做 `realpath` + 前缀校验，拒绝 `..`、绝对路径和越界 symlink；正文加载受 `max_body_tokens` 限制，超限返回截断标记。
 
 ### 11.8.1 冲突处理
 
@@ -176,7 +177,7 @@ Harness：读 skill_registry(active) → 校验 digest → 读取 SKILL.md 正�
 
 ## 11.10 使用反馈与优化
 
-* 每次加载与执行结果写 `skill_usage`；
+* 每次加载与执行结果写 `skill_usage`，并记录 `scope_type/scope_id`；同一 Skill 在不同 Scope 的启用/失败率分开统计；
 * Reflection 周期性分析失败轨迹，对 Skill 提出修订草案（走完整审查流程，不自动生效）；
 * 指标：采用率、成功率、平均节省耗时/Token。
 

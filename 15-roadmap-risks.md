@@ -4,19 +4,22 @@
 
 | 阶段 | 范围 | 主要交付 | 验收标准 |
 |---|---|---|---|
-| M1 基础 | SQLite Schema、同步写入、L0 渲染与冻结、`memory_read`、Markdown 视图 | 核心表、写通道、Policy 雏形、快照 | 写读一致性、幂等、INV-1/2 通过 |
-| M2 检索 | FTS5 + sqlite-vec、RRF、权限前置、回表复核、补充召回、工具接口 | `memory_search`、索引 Worker | 检索基线达标；INV-4 通过；越权矩阵通过 |
-| M3 准入与异步 | 异步抽取、敏感过滤、定性分级、冲突裁决、candidate、授权分离 | Admission、extract_session | 准入评估达标；INV-7 通过 |
-| M4 时序与遗忘 | 双时态、Tombstone 全流程、并发防护、撤权与快照重建、抑制名单 | 清理任务、memory_forget | INV-2/3/6 通过；崩溃注入通过 |
-| M5 Dreaming | 合并/反思/晋升/降级、游标、防反馈环、成本控制 | 整合任务、回滚批次 | INV-8 通过；自强化检测通过 |
-| M6 程序性记忆 | Skill 提取/审查/Git+SQLite 双轨/加载/回滚 | SkillMgr、沙箱校验 | digest 校验、回滚、篡改检测通过 |
-| M7 加固与扩展 | 加密、审计报表、观测面板、记忆中心、（可选）多端同步 | 合规工具、运维手册 | 安全评审通过；备份恢复演练通过 |
+| M1 基础 | SQLite Schema、同步写入、L0 渲染与冻结、`memory_read`、Markdown 视图 | 核心表、写通道、Policy 雏形、快照、Rust 同步写入/L0 渲染 | 写读一致性、幂等、INV-1/2 通过 |
+| M1.5 语义增量 | 附录 D.6/B.3 的字段/表；`index_meta` 唯一；任务租约；`idempotency`；`session_memory_span` | 增量迁移、回填脚本、Rust 执行器、writer/read pool/redaction 骨架与测试 | 迁移可回滚；INV-9/10/11/13 可测 |
+| M2 检索 | FTS5 + sqlite-vec、RRF、权限前置、回表复核、补充召回、工具接口 | `memory_search`、索引/渲染 Worker、Rust FTS/LIKE/向量回退 + Embedding provider + RRF + kinds/as_of_valid/as_of_tx + `GrantPolicy` + `memory_read` 骨架 | 检索基线达标；INV-4 通过；越权矩阵通过 |
+| M3 准入与异步 | 异步抽取、敏感过滤、定性分级、冲突裁决、candidate、授权分离 | Admission、extract_session、Rust Admission/Extractor + LlmExtractor/HTTP provider + memory_worker 异步准入 | 准入评估达标；INV-7 通过 |
+| M4 时序与遗忘 | 双时态、Tombstone 全流程、并发防护、撤权与快照重建、抑制名单、transcript redaction | 清理任务、memory_forget、Rust forget/cleanup/restore | INV-2/3/6 通过；崩溃注入通过 |
+| M5 Dreaming | 合并/反思/晋升/降级、游标、防反馈环、成本控制 | 整合任务、回滚批次、Rust consolidate/reflect/promote/demote + LLM 建议与硬规则 | INV-8 通过；自强化检测通过 |
+| M6 程序性记忆 | Skill 提取/审查/Git+SQLite 双轨/加载/回滚 | SkillMgr、沙箱校验、Rust SkillRegistry | digest 校验、回滚、篡改检测通过 |
+| M7 加固与扩展 | 加密、审计报表、观测面板、记忆中心、（可选）多端同步 | 合规工具、运维手册、Rust SQLCipher feature/多租户路由/TCP sidecar/通用 Adapter/配置/能力探测/读取审计 | 安全评审通过；备份恢复演练通过 |
+
+> M1.5 的 Rust 参考实现见 [`rust/`](rust/README.md)；迁移 SQL 见 [`migrations/`](migrations/README.md)，测试说明见 [`tests/invariants/`](tests/invariants/README.md)。
 
 ### 15.1.1 里程碑依赖
 
 ```
-M1 ─► M2 ─► M3 ─► M4 ─► M5 ─► M6 ─► M7
-        └──────────► M4（Tombstone 依赖索引清理）
+M1 ─► M1.5 ─► M2 ─► M3 ─► M4 ─► M5 ─► M6 ─► M7
+                    └──────────► M4（Tombstone 依赖索引清理）
 M3 ─► M5（Dreaming 依赖准入/冲突内核）
 ```
 
@@ -85,3 +88,8 @@ M1 + M2 + M3 的同步路径子集：用户显式记忆 + L0 注入 + 混合检�
 - [ ] L0 预算与降级机制可观测
 - [ ] 备份恢复包含 Tombstone 重放
 - [ ] 失败即关闭策略覆盖策略引擎与敏感过滤
+- [ ] 删除/撤权/隔离包含 transcript redaction，不只是重建 L0
+- [ ] soft delete 可 restore，且 suppression 被精确移除
+- [ ] 模型发起的 `user_stated` 有内容 grounding，不只凭“保存意图”
+- [ ] `index_watermark` 连续，乱序/失败任务不推进水位
+- [ ] update/forget/restore 有幂等表，重试不返回误判的 `CONFLICT`

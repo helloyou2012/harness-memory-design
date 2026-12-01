@@ -1,5 +1,7 @@
 # 10 记忆隔离与安全治理（Memory Scoping & Governance）
 
+> 撤权/删除后的上下文清除、角色映射与加密数据面见[附录 D](appendix-d-state-lifecycle.md)；本章与附录 D 冲突时，以附录 D 为准。
+
 ## 10.1 目标
 
 多维度权限隔离，并防御通过记忆发起的 Prompt Injection 与持久化污染（Persistent Memory Poisoning）。
@@ -52,6 +54,8 @@
 
 `*` 受用途授权约束。**admin 默认无正文读权限**（最小权限，break-glass 流程需审批并强审计）。
 
+> `memory_record.created_by` 是 editor “删除自己创建”的判定依据（附录 D.6）。本地单用户部署可将 owner/editor/admin 折叠为同一用户，但 break-glass 审计仍必须保留；Team 角色映射在 M7 前不启用。
+
 ### 10.4.1 判定公式
 
 ```
@@ -81,7 +85,7 @@ allow = RBAC(role, action)
 
 Worker 以"系统主体 + 被代理用户上下文"运行，访问范围受代理用户授权限制，**不具备全局读权限**。
 
-```python
+```text
 def check(actor, action, resource, purpose):
     d = cache.get((actor, action, resource.scope, purpose, epoch(resource.scope)))   # 键含 epoch
     if d: return d
@@ -106,6 +110,8 @@ def check(actor, action, resource, purpose):
 ```
 
 强约束：已进入模型上下文的受限内容无法"撤回"，故必须**重建上下文**，不能仅追加"请忽略"。
+
+**上下文清除范围**：重建 L0 只是第一步；此前通过 `memory_search`/`memory_read`/`session_search` 已注入会话的工具结果，必须按附录 D.4 的 `session_memory_span` 做 span redaction。仅重建 L0 不能保证 INV-3。`status=quarantined` 视同删除，触发相同重建与 redaction。模型已改写/转述的内容无法可靠回溯，按 D.3.5 披露残余风险；高敏感场景直接强制新会话。
 
 ## 10.7 事实可信度与指令权限分离
 
@@ -169,6 +175,8 @@ def check(actor, action, resource, purpose):
 | 备份 | 独立密钥；支持密钥轮换与销毁（配合删除合规） |
 | 传输 | 若存在远程 Embedding/LLM：TLS；发送前再次过滤敏感信息 |
 | 内存 | 敏感字段使用后尽快清零；日志不得含正文 |
+
+> 加密必须覆盖“数据面”而非只覆盖 DB：`views/`、`exports/`、`tmp/`、Skill Git 仓库、日志/备份都可能带正文。开启 SQLCipher 时，要么加密/禁用这些派生物，要么在威胁模型中明确接受旁路明文；SQLCipher + FTS5 + sqlite-vec 需在启动能力探测中验证。
 
 ## 10.12 第三方模型的数据暴露
 

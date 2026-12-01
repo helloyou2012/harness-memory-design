@@ -1,0 +1,38 @@
+[package]
+name = "harness-memory-m1_5"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+description = "Reference M1.5 migration and Memory Core skeleton for the Harness memory subsystem"
+license = "UNLICENSED"
+publish = false
+
+[lib]
+name = "harness_memory"
+path = "src/lib.rs"
+
+[features]
+http-llm = ["dep:reqwest"]
+# Encrypted storage. This replaces the default `bundled` SQLite with SQLCipher;
+# it cannot be combined with the plain bundled build, so keep it opt-in.
+sqlcipher = ["rusqlite/bundled-sqlcipher"]
+
+[dependencies]
+anyhow = "1"
+crossbeam-channel = "0.5"
+hex = "0.4"
+reqwest = { version = "0.12", optional = true, default-features = false, features = ["blocking", "json", "rustls-tls"] }
+rusqlite = { version = "0.32", features = ["bundled", "load_extension"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "1"
+tokio = { version = "1", features = ["rt", "macros", "time"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+ulid = "1"
+
+[[bin]]
+name = "m1_5_migrate"
+path = "src/bin/m1_5_migrate.rs"

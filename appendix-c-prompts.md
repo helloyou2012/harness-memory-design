@@ -24,6 +24,7 @@
 6. 不得抽取：证件号、银行卡、密钥、精确住址等敏感信息；健康/宗教/政治/性取向等类别除非用户明确要求保存。
 7. confidence 反映证据强度（0–1），long_term_value 与 generality 为 0–1 的估计。
 8. 没有值得记忆的内容时返回 {"candidates": []}。
+9. 输出 tags（1–5 个主题标签）与 sensitivity（none/low/high）；无法判断时 sensitivity=high，并只作为 candidate。
 
 仅输出符合 Schema 的 JSON。
 ```
@@ -41,6 +42,7 @@
 ```
 
 > `existing_summaries` 为参考，**不得**作为 evidence；注入区事件不传入。
+> `RANDOM_BOUNDARY` 必须用 CSPRNG 生成，并在拼接前确认未出现在任何事件文本中；若出现则重新生成。
 
 ## C.2 合并（Consolidation）提示词
 
@@ -123,4 +125,5 @@
 5. 用户更正与你的记忆冲突时，以用户为准，并按需调用 memory_write 更正。
 6. 遵守检索预算；重复检索同一问题没有意义。
 7. 不要向用户暴露与当前任务无关的记忆内容。
+8. 引用记忆时保留条目 ID（如 [P-017]），便于审计与“有效使用”统计；不要把记忆内容改写成自己的先验。
 ```

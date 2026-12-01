@@ -1,5 +1,7 @@
 # 09 时序记忆与遗忘（Temporal Memory & Forgetting）
 
+> 删除传播、软删除恢复、epoch 与 suppression 的权威语义见[附录 D](appendix-d-state-lifecycle.md)；本章与附录 D 冲突时，以附录 D 为准。
+
 ## 9.1 目标
 
 1. 处理知识随时间演进：区分"事实何时为真"与"系统何时知道"。
@@ -94,16 +96,34 @@ WHERE record_id=:id AND tx_from <= :t_tx AND (tx_to IS NULL OR tx_to > :t_tx)
 
 ```sql
 BEGIN IMMEDIATE;
-  INSERT INTO tombstone(id,target_type,target_id,mode,requested_by,created_at,cleanup_state) VALUES(...);
-  UPDATE memory_record SET status='tombstoned', updated_at=:now, row_version=row_version+1
-   WHERE id IN (:direct_ids) OR id IN (SELECT src FROM memory_edge WHERE rel='derived_from' AND dst IN (:direct_ids)); -- 递归传播
+  INSERT INTO tombstone(id,target_type,target_id,mode,requested_by,created_at,recover_until,cleanup_state) VALUES(...);
+
+  -- 1) 派生闭包：direct_ids 出发，沿 derived_from 反向（dst=源）递归
+  WITH RECURSIVE affected(id) AS (
+    SELECT id FROM memory_record WHERE id IN (:direct_ids)
+    UNION
+    SELECT e.src FROM memory_edge e JOIN affected a ON e.dst=a.id
+     WHERE e.rel='derived_from'
+  )
+  UPDATE memory_record
+     SET status='tombstoned', updated_at=:now, row_version=row_version+1
+   WHERE id IN (SELECT id FROM affected);
+
+  -- 2) raw_event 目标：先由 evidence_link 反查受影响 record，再纳入 affected 闭包
+  -- 3) session 目标：先展开 raw_event(session_id)，再执行 2)
+  -- 4) scope/user 目标：展开 record/event 集合，并收集所有受影响 scope
   UPDATE raw_event SET tombstoned=1 WHERE id IN (:event_ids);
-  INSERT OR IGNORE INTO suppression(fingerprint,scope_type,scope_id,created_at) VALUES(...);
-  UPDATE policy_epoch SET epoch=epoch+1 WHERE scope_type=:t AND scope_id=:i;
+
+  INSERT OR IGNORE INTO suppression(fingerprint,scope_type,scope_id,created_at,tombstone_id) VALUES(...);
+  UPDATE policy_epoch
+     SET epoch=epoch+1, updated_at=:now
+   WHERE (scope_type, scope_id) IN (VALUES (:t1,:i1), (:t2,:i2) /* ... 所有受影响 scope */);
   INSERT INTO task_queue(type,payload,dedupe_key,priority,run_after,created_at) VALUES('tombstone_cleanup',:tid,:tid,0,:now,:now);
   INSERT INTO audit_log(...);
 COMMIT;
 ```
+
+> `raw_event` / `session` / `scope` / `user` 目标必须先解析为 `(R=record 集合, E=raw_event 集合, S=scope 集合)`，再执行上述事务；`:direct_ids` 不能只理解为 record ID。完整 target 解析、派生闭包、epoch 批量更新与 suppression 规则见附录 D.3。
 
 提交后：新读取不返回；Harness 使快照/文件视图/检索缓存失效，下一次模型调用前重建上下文。
 
@@ -147,7 +167,7 @@ T3  Worker 抽取完成，准备提交新记忆（新 ID）
 
 **关键**：校验与写入必须在**同一事务**完成；不得"事务外校验、事务外写入"，否则存在 TOCTOU 窗口。
 
-```python
+```text
 def commit_extracted(plan):
     with write_tx() as tx:                         # 同一 BEGIN IMMEDIATE
         if tx.any_tombstoned(plan.source_event_ids): return Skip('source_deleted')
@@ -188,6 +208,13 @@ memory_forget(target, mode)
 * `hard`：直接进入清理；完成后回执"已彻底删除（备份将于 X 天内自然过期）"。
 * 批量删除（query/scope/all）**必须二次确认**并展示影响范围预览。
 
+### 9.9.1 软删除/恢复生命周期
+
+1. `soft` 提交：写 tombstone（`recover_until=now+window`），`record.status='tombstoned'`，保存 `status_before_tombstone`，写 suppression（带 `tombstone_id`），`policy_epoch++`；**不立即清理内容**。
+2. `recover_until` 前：`memory_restore` 仅允许 record 级；事务内恢复 `status_before_tombstone`/`current_version`/evidence，删除对应 suppression，置 `tombstone.cleanup_state='restored'`，入队 `index_upsert`，`policy_epoch++`。
+3. 到期：调度 `soft_delete_expire` 将 mode 转 hard，入队 `tombstone_cleanup`；清理完成才回执“已彻底删除”。
+4. `hard`：立即清理；不可 restore。session/scope/user 级删除默认 hard/不可恢复。
+
 ## 9.10 保留期与自动过期
 
 | 数据 | 默认保留 | 过期动作 |
@@ -197,6 +224,8 @@ memory_forget(target, mode)
 | TTL 记忆 | 到期 | `invalidated` |
 | soft 删除恢复窗口 | 14 天 | 转 hard |
 | audit_log | 365 天 | 归档/删除（不含正文） |
+
+> 保留/撤权事件对派生记忆、Skill、审计的动作矩阵见附录 D.3.4；本节只给默认保留期。硬删除回执前必须 fsync 独立 tombstone 日志（见 9.11），否则 `synchronous=NORMAL` 下断电可能丢失最后删除事务。
 
 ## 9.11 备份与"复活"风险
 

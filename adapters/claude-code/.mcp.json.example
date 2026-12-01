@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "harness-memory": {
+      "command": "/absolute/path/to/memoryd-mcp",
+      "args": [
+        "--db", "/Users/you/.harness/memory/memory.db",
+        "--actor", "u1",
+        "--purpose", "cross_session",
+        "--scope", "user:u1",
+        "--policy", "local"
+      ]
+    }
+  }
+}

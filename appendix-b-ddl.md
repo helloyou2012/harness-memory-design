@@ -1,6 +1,7 @@
 # 附录 B：完整 DDL 与索引
 
 > 约定：时间为 UTC 毫秒 INTEGER；布尔为 0/1；JSON 存 TEXT。
+> 增量 DDL（M1.5）见 B.3；本附录其余部分为基线 DDL，B.3 与基线合并后即为完整 schema。
 
 ```sql
 PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;
@@ -100,7 +101,7 @@ CREATE TABLE tombstone (
   target_id TEXT NOT NULL, mode TEXT NOT NULL CHECK (mode IN ('soft','hard')),
   reason TEXT, requested_by TEXT NOT NULL, created_at INTEGER NOT NULL,
   recover_until INTEGER,
-  cleanup_state TEXT NOT NULL DEFAULT 'pending' CHECK (cleanup_state IN ('pending','running','done','failed')),
+  cleanup_state TEXT NOT NULL DEFAULT 'pending' CHECK (cleanup_state IN ('pending','running','done','failed','restored')),
   cleanup_progress TEXT
 );
 CREATE INDEX idx_tomb_target ON tombstone(target_type, target_id);
@@ -190,3 +191,198 @@ SELECT r.scope_type,r.scope_id,v.subject,v.attribute,COUNT(*) c
 FROM memory_record r JOIN memory_version v ON v.record_id=r.id AND v.tx_to IS NULL
 WHERE r.status='active' GROUP BY 1,2,3,4 HAVING c>1;
 ```
+
+## B.3 增量 DDL（M1.5）
+
+> 与附录 D.6 对应。迁移按“先加可空列/新表 → 回填 → 建唯一索引”的顺序执行；每个迁移在单事务内完成。
+> 可执行参考迁移见 [`migrations/0001_m1_5_schema.sql`](migrations/0001_m1_5_schema.sql) 与 [`rust/src/bin/m1_5_migrate.rs`](rust/src/bin/m1_5_migrate.rs)。
+> 若已有库的 `tombstone.cleanup_state` CHECK 不含 `restored`，M1.5 需重建该表（SQLite 不支持直接修改 CHECK）；新库直接使用基线定义。
+
+```sql
+-- 1) 状态/恢复所需的字段
+ALTER TABLE memory_record ADD COLUMN created_by TEXT;
+ALTER TABLE memory_record ADD COLUMN status_before_quarantine TEXT;
+ALTER TABLE memory_record ADD COLUMN quarantined_at INTEGER;
+ALTER TABLE memory_record ADD COLUMN status_before_tombstone TEXT;
+ALTER TABLE memory_record ADD COLUMN deleted_at INTEGER;
+
+-- 2) 快照版本与 epoch 分离
+ALTER TABLE policy_epoch ADD COLUMN l0_version INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE policy_epoch ADD COLUMN updated_at INTEGER;
+
+-- 3) 抑制名单反向引用（tombstone.recover_until 已在基线 DDL）
+ALTER TABLE suppression ADD COLUMN tombstone_id TEXT;
+
+-- 4) L2 脱敏状态与版本 token 估算
+ALTER TABLE raw_event ADD COLUMN redaction_state TEXT NOT NULL DEFAULT 'none';  -- none|masked|redacted
+ALTER TABLE memory_version ADD COLUMN token_count INTEGER;
+
+-- 5) 任务租约 fencing
+ALTER TABLE task_queue ADD COLUMN lease_token TEXT;
+ALTER TABLE task_queue ADD COLUMN lease_owner TEXT;
+
+-- 6) 索引元数据唯一性（回填去重后执行）
+CREATE UNIQUE INDEX uq_meta_version ON index_meta(record_id, version);
+
+-- 7) 同一 target+mode 只允许一个未完成 tombstone
+CREATE UNIQUE INDEX uq_tombstone_active
+ON tombstone(target_type, target_id, mode)
+WHERE cleanup_state IN ('pending','running');
+
+-- 8) 标签
+CREATE TABLE memory_tag (
+  record_id TEXT NOT NULL,
+  version INTEGER NOT NULL,
+  tag TEXT NOT NULL,
+  PRIMARY KEY (record_id, version, tag)
+);
+CREATE INDEX idx_tag_tag ON memory_tag(tag);
+
+-- 9) 有效使用埋点
+CREATE TABLE memory_usage (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  record_id TEXT NOT NULL,
+  version INTEGER NOT NULL,
+  session_id TEXT,
+  turn_id TEXT,
+  signal TEXT NOT NULL CHECK (signal IN
+    ('injected','read','search_hit','cited','confirmed','task_success_attributed')),
+  weight REAL NOT NULL DEFAULT 1.0,
+  ts INTEGER NOT NULL
+);
+CREATE INDEX idx_usage_record ON memory_usage(record_id, ts);
+CREATE INDEX idx_usage_session ON memory_usage(session_id, ts);
+
+-- 10) 写接口幂等
+CREATE TABLE idempotency (
+  key TEXT PRIMARY KEY,
+  actor TEXT NOT NULL,
+  request_hash TEXT NOT NULL,
+  result_json TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL
+);
+
+-- 11) Dreaming 批次与回滚
+CREATE TABLE change_batch (
+  id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL,                       -- consolidate|reflect|promote|demote|rollback
+  plan_json TEXT NOT NULL,
+  before_json TEXT,
+  after_json TEXT,
+  state TEXT NOT NULL CHECK (state IN ('planned','applied','rolled_back')),
+  created_at INTEGER NOT NULL,
+  applied_at INTEGER,
+  rolled_back_at INTEGER
+);
+
+-- 12) 连续索引低水位
+CREATE TABLE index_watermark (
+  index_name TEXT PRIMARY KEY,              -- fts|vec|combined
+  contiguous_tx_from INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+-- 13) session → scope 映射（scope/user 删除解析）
+CREATE TABLE session_scope (
+  session_id TEXT NOT NULL,
+  scope_type TEXT NOT NULL,
+  scope_id TEXT NOT NULL,
+  PRIMARY KEY (session_id, scope_type, scope_id)
+);
+CREATE INDEX idx_sess_scope ON session_scope(scope_type, scope_id);
+
+-- 14) 会话内记忆 span（transcript redaction）
+CREATE TABLE session_memory_span (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  session_id TEXT NOT NULL,
+  message_id TEXT NOT NULL,
+  span_start INTEGER NOT NULL,
+  span_end INTEGER NOT NULL,
+  record_id TEXT NOT NULL,
+  version INTEGER NOT NULL,
+  source TEXT NOT NULL CHECK (source IN
+    ('l0','delta','memory_search','memory_read','session_search')),
+  created_at INTEGER NOT NULL,
+  redacted_at INTEGER
+);
+CREATE INDEX idx_span_session ON session_memory_span(session_id, redacted_at);
+CREATE INDEX idx_span_record ON session_memory_span(record_id);
+
+-- 15) 争议分组（可选；两方争议也可只用 memory_edge.conflicts_with）
+CREATE TABLE dispute_group (
+  id TEXT PRIMARY KEY,
+  scope_type TEXT NOT NULL,
+  scope_id TEXT NOT NULL,
+  subject TEXT,
+  attribute TEXT,
+  state TEXT NOT NULL CHECK (state IN ('open','resolved')),
+  created_at INTEGER NOT NULL,
+  resolved_at INTEGER
+);
+CREATE TABLE dispute_member (
+  group_id TEXT NOT NULL,
+  record_id TEXT NOT NULL,
+  version INTEGER NOT NULL,
+  PRIMARY KEY (group_id, record_id)
+);
+
+-- 16) 可移植向量回退（sqlite-vec 不可用时）
+CREATE TABLE memory_embedding (
+  record_id TEXT NOT NULL,
+  version INTEGER NOT NULL,
+  model TEXT NOT NULL,
+  dim INTEGER NOT NULL,
+  vector BLOB NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (record_id, version, model)
+);
+CREATE INDEX idx_embedding_record ON memory_embedding(record_id);
+
+-- 17) Skill 生效状态与使用统计（文件在 Git，SQLite 管 active/digest）
+CREATE TABLE skill_registry (
+  skill TEXT NOT NULL,
+  commit_sha TEXT NOT NULL,
+  version TEXT NOT NULL,
+  scope_type TEXT NOT NULL,
+  scope_id TEXT NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('draft','reviewing','active','disabled','retired')),
+  risk_level TEXT NOT NULL DEFAULT 'low' CHECK (risk_level IN ('low','medium','high')),
+  content_digest TEXT NOT NULL,
+  approved_by TEXT,
+  approved_at INTEGER,
+  derived_from TEXT,
+  PRIMARY KEY (skill, commit_sha, scope_type, scope_id)
+);
+CREATE UNIQUE INDEX uq_skill_active
+ON skill_registry(skill, scope_type, scope_id) WHERE state='active';
+CREATE TABLE skill_usage (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  skill TEXT NOT NULL,
+  commit_sha TEXT NOT NULL,
+  session_id TEXT,
+  outcome TEXT CHECK (outcome IN ('success','fail','aborted')),
+  duration_ms INTEGER,
+  ts INTEGER NOT NULL
+);
+CREATE INDEX idx_skill_usage ON skill_usage(skill, ts);
+
+-- 18) 每日运行指标（成本/质量看板）
+CREATE TABLE metrics_daily (
+  day TEXT NOT NULL,              -- UTC yyyy-mm-dd
+  metric TEXT NOT NULL,
+  value INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (day, metric)
+);
+
+-- 19) 每个 Scope 库内的租户成员（Project/Team 共享）
+CREATE TABLE tenant_member (
+  actor TEXT NOT NULL,
+  role TEXT NOT NULL,
+  added_at INTEGER NOT NULL,
+  PRIMARY KEY (actor, role)
+);
+```
+
+> 回填顺序：先为现有 record 填 `created_by`/`status_before_*`（可为空），为 `policy_epoch` 填 `updated_at`；`index_meta` 去重后再建 `uq_meta_version`；`memory_tag` 从 `memory_version.condition_json` 或抽取结果回填（可选）。

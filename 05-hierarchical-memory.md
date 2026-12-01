@@ -39,7 +39,7 @@ a=0.25  b=0.30  c=0.30(置顶保底)  d=0.10  e=0.15  f=0.20
 
 ### 5.3.2 装填算法
 
-```python
+```text
 def render_l0(scope_set, budget, epoch):
     items = db.select_active_l0(scope_set)                 # 已按 policy 过滤
     items.sort(key=lambda r: -priority(r))
@@ -53,6 +53,10 @@ def render_l0(scope_set, budget, epoch):
     skl  = build_skill_index(scope_set, budget.l0_skill)
     return Template(items=out, nav=nav, skills=skl, epoch=epoch)
 ```
+
+**置顶保底**：先为 `pinned` 条目预留固定槽位（默认 `l0_pinned_reserve`，或 pinned 全部优先装入）；剩余预算再按 priority 装填。若 pinned 自身超预算，返回 `BUDGET_EXCEEDED` 并提示用户取舍，不得静默丢弃 pinned。
+
+**量纲统一**：priority 各分量先归一化到 0–1 再加权；`reuse_value` 只计“有效使用”次数（见 8.10），不得把单纯注入计入。
 
 ## 5.4 L0 渲染格式
 
@@ -134,6 +138,8 @@ def render_l0(scope_set, budget, epoch):
 | 同 `(subject, attribute)` 在不同 Scope 取值不同 | 更具体的 Scope 优先：project > team > user > agent；但**用户显式当前指令**最高 |
 | 条件不重叠 | 共存，分别标注适用条件 |
 | 预算紧张 | 先保证 user 偏好与 project 约定，再填 team 与 agent 经验 |
+
+检索返回前按 `(subject, attribute, condition)` 做跨 Scope 语义去重：保留更具体 Scope 的条目并附 `also_in=...`，避免同一事实重复占用检索预算。约束类与偏好类可分别定义 Scope 优先级，不要用一个顺序覆盖所有 kind。
 
 ## 5.10 Token 预算与模型适配
 
